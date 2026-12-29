@@ -40,7 +40,13 @@ interface MatchCache {
   /** BC titles for matched ids, used to build collection entries. */
   titles: Record<string, string>;
   matchedAt: number;
+  /** How many series groups have been searched (import resumes from here). */
+  searchedUpTo?: number;
 }
+
+/** Searches allowed per getOrderedSeries call; the import resumes on the
+ *  next refresh so no single app call runs for minutes. */
+const SEARCH_BUDGET_PER_CALL = 30;
 
 const CACHE_STATE_PREFIX = "cbo_match_";
 const DELETIONS_STATE_PREFIX = "cbo_del_";
@@ -259,24 +265,25 @@ export async function getOrderedSeries(
     const groups = parsed.seriesGroups.map((g) => ({
       key: seriesKey(g.series, g.year),
       series: g.series,
+      year: g.year,
     }));
     Application.setState(groups, `cbo_groups_${config.id}`);
 
+    // Resume where a previous call stopped, and only spend a bounded number
+    // of searches per call so the app bridge never times out.
     let searched = 0;
-    for (const group of parsed.seriesGroups) {
-      const key = seriesKey(group.series, group.year);
+    for (let gi = cache.searchedUpTo ?? 0; gi < groups.length && searched < SEARCH_BUDGET_PER_CALL; gi++, searched++) {
+      const group = groups[gi];
       const match = await matchSeriesOnBC(group.series, group.year);
       if (match) {
-        cache.matches[key] = match.mangaId;
-        cache.titles[key] = match.title;
+        cache.matches[group.key] = match.mangaId;
+        cache.titles[group.key] = match.title;
       } else {
-        cache.matches[key] = "";
+        cache.matches[group.key] = "";
       }
-      searched += 1;
-      if (searched % 10 === 0) {
-        // Persist progressively so an interrupted import keeps its progress.
-        Application.setState(cache, cacheKey);
-      }
+      cache.searchedUpTo = gi + 1;
+      // Persist every step: a killed call keeps its progress.
+      Application.setState(cache, cacheKey);
       await Application.sleep(SEARCH_PAUSE_MS / 1000);
     }
     Application.setState(cache, cacheKey);
@@ -317,6 +324,7 @@ export async function getOrderedSeries(
 interface CachedGroup {
   key: string;
   series: string;
+  year?: number;
 }
 
 /** Replay the grouping of a cached match so order and series names survive. */

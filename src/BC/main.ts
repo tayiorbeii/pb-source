@@ -69,6 +69,9 @@ export class BCExtension implements BCImplementation {
     this.requestManager.registerInterceptor();
     this.cookieStorageInterceptor.registerInterceptor();
     await this.syncWebViewUserAgent();
+    // Drop cached discover items so section changes (new sections, reorders)
+    // are picked up instead of showing stale, misaligned listings.
+    Application.invalidateDiscoverSections();
   }
 
   /**
