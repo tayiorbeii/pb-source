@@ -37,6 +37,7 @@ import {
   collectionIdFor,
   commitReadingOrderChanges,
   getImportProgress,
+  getReadingOrderSeriesRange,
   getOrderedSeries,
   getReadingOrderConfigs,
   clearMatchCache,
@@ -187,16 +188,17 @@ export class BCExtension implements BCImplementation {
           ? String(query.metadata.readingOrderTitle)
           : "Reading order",
       };
-      const PAGE_SIZE = 40;
 
-      const series = await getOrderedSeries(config, (request) => this.fetchCheerio(request));
-      const progress = getImportProgress(config);
-      const start = (page - 1) * PAGE_SIZE;
-      const slice = series.slice(start, start + PAGE_SIZE);
-      const hasMore = !progress.complete || start + PAGE_SIZE < series.length;
+      // One page == the next 30 groups of the reading order: the searches for
+      // exactly that range run inside this call (budget-aligned), so every
+      // "load more" extends the list by its own chunk, in story order.
+      const PAGE_GROUPS = 30;
+      const start = (page - 1) * PAGE_GROUPS;
+      const to = start + PAGE_GROUPS;
 
+      const { items, hasMore } = await getReadingOrderSeriesRange(config, start, to);
       return {
-        items: slice.map((manga) => ({
+        items: items.map((manga) => ({
           mangaId: manga.mangaId,
           title: manga.mangaInfo.primaryTitle,
           imageUrl: manga.mangaInfo.thumbnailUrl,

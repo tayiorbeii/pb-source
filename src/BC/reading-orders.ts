@@ -254,14 +254,15 @@ function parseMangaIdFromHref(href: string): string | undefined {
  * Load (building on first use) the ordered matched series for a reading
  * order. Searches run once and are cached in stateManager.
  */
-export async function getOrderedSeries(
-  config: ReadingOrderConfig,
-  fetchCheerio: (request: { url: string; method: string }) => Promise<CheerioAPI>,
-): Promise<SourceManga[]> {
+/**
+ * Loads the match cache and the ordered group list, parsing the CBO page on
+ * first use. Throws only if the CBO page itself cannot be fetched.
+ */
+async function loadCacheAndGroups(config: ReadingOrderConfig): Promise<{
+  cache: MatchCache;
+  groups: { key: string; series: string; year?: number }[];
+}> {
   const cacheKey = CACHE_STATE_PREFIX + config.id;
-  const deletionsKey = DELETIONS_STATE_PREFIX + config.id;
-  const additionsKey = ADDITIONS_STATE_PREFIX + config.id;
-
   let cache = Application.getState(cacheKey) as MatchCache | undefined;
   if (!cache || !cache.matches) {
     const [response, data] = await Application.scheduleRequest({
@@ -274,7 +275,13 @@ export async function getOrderedSeries(
     const parsed = parseReadingOrder(Application.arrayBufferToUTF8String(data));
 
     Application.setState(parsed.title, `cbo_title_${config.id}`);
-    cache = { matches: {}, covers: {}, titles: {}, matchedAt: Date.now() };
+    cache = {
+      matches: {},
+      covers: {},
+      titles: {},
+      matchedAt: Date.now(),
+      searchedUpTo: 0,
+    };
 
     const groups = parsed.seriesGroups.map((g) => ({
       key: seriesKey(g.series, g.year),
@@ -282,47 +289,70 @@ export async function getOrderedSeries(
       year: g.year,
     }));
     Application.setState(groups, `cbo_groups_${config.id}`);
-
-    // Resume where a previous call stopped, and only spend a bounded number
-    // of searches per call so the app bridge never times out.
-    // Caches written by earlier releases lack newer fields; normalize them
-    // before anything reads them.
-    if (!cache.covers) cache.covers = {};
-    if (!cache.titles) cache.titles = {};
-    if (cache.searchedUpTo === undefined) cache.searchedUpTo = 0;
-
-    let searched = 0;
-    for (let gi = cache.searchedUpTo ?? 0; gi < groups.length && searched < SEARCH_BUDGET_PER_CALL; gi++, searched++) {
-      const group = groups[gi];
-      const match = await matchSeriesOnBC(group.series, group.year);
-      if (match) {
-        cache.matches[group.key] = match.mangaId;
-        cache.titles[group.key] = match.title;
-        cache.covers[group.key] = match.cover;
-      } else {
-        cache.matches[group.key] = "";
-      }
-      cache.searchedUpTo = gi + 1;
-      // Persist every step: a killed call keeps its progress.
-      Application.setState(cache, cacheKey);
-      await Application.sleep(SEARCH_PAUSE_MS / 1000);
-    }
-    Application.setState(cache, cacheKey);
   }
 
-  const deletions = Application.getState(deletionsKey) as string[] | undefined;
-  const additions = Application.getState(additionsKey) as SourceManga[] | undefined;
-  const removed = new Set(deletions ?? []);
+  // Caches written by earlier releases lack newer fields; normalize them
+  // before anything reads them.
+  if (!cache.covers) cache.covers = {};
+  if (!cache.titles) cache.titles = {};
+  if (cache.searchedUpTo === undefined) cache.searchedUpTo = 0;
 
-  const ordered: SourceManga[] = [];
-  const seenIds = new Set<string>();
-  for (const group of parseGroupsFromCache(config, cache)) {
+  const groups = (Application.getState(`cbo_groups_${config.id}`) as
+    | { key: string; series: string; year?: number }[]
+    | undefined) ?? [];
+
+  return { cache, groups };
+}
+
+/**
+ * Makes sure groups [0, upto) have been searched, spending at most
+ * SEARCH_BUDGET_PER_CALL searches per call; the caller re-invokes (page
+ * loads, collection refreshes) to continue.
+ */
+async function ensureSearched(
+  config: ReadingOrderConfig,
+  upto: number,
+): Promise<{ cache: MatchCache; groups: { key: string; series: string; year?: number }[]; complete: boolean }> {
+  const { cache, groups } = await loadCacheAndGroups(config);
+
+  let searched = 0;
+  const target = Math.min(upto, groups.length);
+  for (let gi = cache.searchedUpTo ?? 0; gi < target && searched < SEARCH_BUDGET_PER_CALL; gi++, searched++) {
+    const group = groups[gi];
+    const match = await matchSeriesOnBC(group.series, group.year);
+    if (match) {
+      cache.matches[group.key] = match.mangaId;
+      cache.titles[group.key] = match.title;
+      cache.covers[group.key] = match.cover;
+    } else {
+      cache.matches[group.key] = "";
+    }
+    cache.searchedUpTo = gi + 1;
+    // Persist every step: a killed call keeps its progress.
+    Application.setState(cache, CACHE_STATE_PREFIX + config.id);
+    await Application.sleep(SEARCH_PAUSE_MS / 1000);
+  }
+  Application.setState(cache, CACHE_STATE_PREFIX + config.id);
+
+  const complete = groups.length > 0 && (cache.searchedUpTo ?? 0) >= groups.length;
+  return { cache, groups, complete };
+}
+
+/** Matched series for groups [from, to), deduped, in story order. */
+function matchedSeriesInRange(
+  cache: MatchCache,
+  groups: { key: string; series: string; year?: number }[],
+  from: number,
+  to: number,
+): SourceManga[] {
+  const items: SourceManga[] = [];
+  const seen = new Set<string>();
+  for (let gi = Math.max(0, from); gi < Math.min(to, groups.length); gi++) {
+    const group = groups[gi];
     const mangaId = cache.matches[group.key];
-    // Several reading-order groups can resolve to the same series; keep the
-    // first (earliest story position) only.
-    if (!mangaId || removed.has(mangaId) || seenIds.has(mangaId)) continue;
-    seenIds.add(mangaId);
-    ordered.push({
+    if (!mangaId || seen.has(mangaId)) continue;
+    seen.add(mangaId);
+    items.push({
       mangaId,
       mangaInfo: {
         primaryTitle: cache.titles[group.key] ?? group.series,
@@ -333,34 +363,35 @@ export async function getOrderedSeries(
       } as SourceManga["mangaInfo"],
     });
   }
-
-  for (const addition of additions ?? []) {
-    if (!ordered.some((m) => m.mangaId === addition.mangaId)) {
-      ordered.push(addition);
-    }
-  }
-  return ordered;
+  return items;
 }
 
-interface CachedGroup {
-  key: string;
-  series: string;
-  year?: number;
+/**
+ * Reading-order page: group range [from, to) is searched (budget-bounded)
+ * and its matched series returned in order.
+ */
+export async function getReadingOrderSeriesRange(
+  config: ReadingOrderConfig,
+  from: number,
+  to: number,
+): Promise<{ items: SourceManga[]; hasMore: boolean }> {
+  const { cache, groups, complete } = await ensureSearched(config, to);
+  const items = matchedSeriesInRange(cache, groups, from, to);
+  const hasMore = !complete || to < groups.length;
+  return { items, hasMore };
 }
 
-/** Replay the grouping of a cached match so order and series names survive. */
-function parseGroupsFromCache(config: ReadingOrderConfig, cache: MatchCache): CachedGroup[] {
-  const cachedGroups = Application.getState(`cbo_groups_${config.id}`) as CachedGroup[] | undefined;
-  if (cachedGroups && cachedGroups.length > 0) {
-    return cachedGroups.filter((g) => g.key in cache.matches);
-  }
-  return Object.keys(cache.matches).map((key) => ({
-    key,
-    series: key.split("|")[0],
-  }));
+/** All matched series so far (managed collections). Import resumes per call. */
+export async function getOrderedSeries(
+  config: ReadingOrderConfig,
+  fetchCheerio?: (request: { url: string; method: string }) => Promise<CheerioAPI>,
+): Promise<SourceManga[]> {
+  void fetchCheerio;
+  const { cache, groups, complete } = await ensureSearched(config, Number.MAX_SAFE_INTEGER);
+  void complete;
+  return matchedSeriesInRange(cache, groups, 0, cache.searchedUpTo ?? 0);
 }
 
-/** Persist user edits made inside Paperback's collection UI. */
 export function commitReadingOrderChanges(
   collectionId: string,
   additions: SourceManga[],
@@ -378,7 +409,6 @@ export function commitReadingOrderChanges(
   }
 }
 
-/** How far the import has progressed for a reading order. */
 export function getImportProgress(config: ReadingOrderConfig): {
   searched: number;
   total: number;
