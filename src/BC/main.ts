@@ -75,6 +75,10 @@ export class BCExtension implements BCImplementation {
     // Drop cached discover items so section changes (new sections, reorders)
     // are picked up instead of showing stale, misaligned listings.
     Application.invalidateDiscoverSections();
+    // Warm the section chip caches so Browse never sits on a cold spinner.
+    void this.getReadingOrdersSectionItems({ id: "reading_orders" } as never);
+    void this.getFoldersSectionItems({ id: "folders" } as never);
+    void this.getPopularNowSectionItems({ id: "popular_now_section" } as never);
   }
 
   /**
@@ -632,50 +636,46 @@ export class BCExtension implements BCImplementation {
   }
 
   /**
-   * Reading orders discovered from comicbookreadingorders.com's index, so
-   * the section has a full catalog (and a working expand arrow).
+   * Serve cached section chips instantly; refresh in the background when
+   * stale. A never-frozen spinner matters more than always-fresh data here.
    */
-  async getReadingOrdersSectionItems(
-    _section: DiscoverSection,
+  private async cachedSectionItems(
+    cacheKey: string,
+    ttlMs: number,
+    fetchItems: () => Promise<DiscoverSectionItem[]>,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    // The homepage lists recent orders; full catalogs sit on the category
-    // indexes. Fetch all, merge, dedupe.
-    const pages = [
-      "https://comicbookreadingorders.com/",
-      "https://comicbookreadingorders.com/marvel/",
-      "https://comicbookreadingorders.com/dc/",
-      "https://comicbookreadingorders.com/other/",
-    ];
-    let orders: { url: string; title: string }[] = [];
-    const seenUrls = new Set<string>();
-    for (const page of pages) {
-      try {
-        const [response, data] = await Application.scheduleRequest({
-          url: page,
-          method: "GET",
-        });
-        if (response.status !== 200) continue;
-        for (const order of parseCboIndex(Application.arrayBufferToUTF8String(data))) {
-          if (seenUrls.has(order.url)) continue;
-          seenUrls.add(order.url);
-          orders.push(order);
-        }
-      } catch {
-        // One failing page does not sink the section.
+    const cached = Application.getState(cacheKey) as
+      | { items: DiscoverSectionItem[]; fetchedAt: number }
+      | undefined;
+    const isFresh = Boolean(cached?.items?.length) && Date.now() - (cached?.fetchedAt ?? 0) < ttlMs;
+    if (!isFresh) {
+      // Background refresh; also warms the cache from initialise()'s prefetch.
+      void fetchItems()
+        .then((items) => {
+          if (items.length > 0) {
+            Application.setState({ items, fetchedAt: Date.now() }, cacheKey);
+          }
+        })
+        .catch(() => {});
+    }
+    if (cached?.items?.length) {
+      return { items: cached.items };
+    }
+    // Nothing cached at all: first-ever load has to wait for one fetch.
+    try {
+      const items = await fetchItems();
+      if (items.length > 0) {
+        Application.setState({ items, fetchedAt: Date.now() }, cacheKey);
       }
+      return { items: items.length > 0 ? items : this.readingOrdersFallbackItems() };
+    } catch {
+      return { items: this.readingOrdersFallbackItems() };
     }
-    for (const config of await getReadingOrderConfigs()) {
-      if (!seenUrls.has(config.url)) {
-        seenUrls.add(config.url);
-        orders.push({ url: config.url, title: config.title });
-      }
-    }
-    if (orders.length === 0) {
-      orders = [{ url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/", title: "Star Wars (Marvel)" }];
-    }
+  }
 
-    return {
-      items: orders.map((order) => ({
+  private readingOrdersFallbackItems(): DiscoverSectionItem[] {
+    return [
+      {
         type: "genresCarouselItem" as const,
         searchQuery: {
           title: "",
@@ -684,14 +684,82 @@ export class BCExtension implements BCImplementation {
             collectedIds: [] as string[],
             genre: "",
             folderUrl: "",
-            readingOrderUrl: order.url,
-            readingOrderTitle: order.title,
+            readingOrderUrl: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
+            readingOrderTitle: "Star Wars (Marvel)",
           },
         },
-        name: order.title,
+        name: "Star Wars (Marvel)",
         metadata: { page: 1 },
-      })),
-    };
+      },
+    ];
+  }
+
+  /**
+   * Reading orders discovered from comicbookreadingorders.com's index, so
+   * the section has a full catalog (and a working expand arrow).
+   */
+  async getReadingOrdersSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    return this.cachedSectionItems(
+      "cbo_reading_orders_items",
+      6 * 60 * 60 * 1000,
+      async () => {
+        const pages = [
+          "https://comicbookreadingorders.com/",
+          "https://comicbookreadingorders.com/marvel/",
+          "https://comicbookreadingorders.com/dc/",
+          "https://comicbookreadingorders.com/other/",
+        ];
+        const orders: { url: string; title: string }[] = [];
+        const seenUrls = new Set<string>();
+        for (const page of pages) {
+          try {
+            const [response, data] = await Application.scheduleRequest({
+              url: page,
+              method: "GET",
+            });
+            if (response.status !== 200) continue;
+            for (const order of parseCboIndex(Application.arrayBufferToUTF8String(data))) {
+              if (seenUrls.has(order.url)) continue;
+              seenUrls.add(order.url);
+              orders.push(order);
+            }
+          } catch {
+            // One failing page does not sink the section.
+          }
+        }
+        for (const config of await getReadingOrderConfigs()) {
+          if (!seenUrls.has(config.url)) {
+            seenUrls.add(config.url);
+            orders.push({ url: config.url, title: config.title });
+          }
+        }
+        if (orders.length === 0) {
+          orders.push({
+            url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
+            title: "Star Wars (Marvel)",
+          });
+        }
+
+        return orders.map((order) => ({
+          type: "genresCarouselItem" as const,
+          searchQuery: {
+            title: "",
+            metadata: {
+              page: 1,
+              collectedIds: [] as string[],
+              genre: "",
+              folderUrl: "",
+              readingOrderUrl: order.url,
+              readingOrderTitle: order.title,
+            },
+          },
+          name: order.title,
+          metadata: { page: 1 },
+        }));
+      },
+    );
   }
 
   async getPopularSectionItems(
@@ -803,7 +871,6 @@ export class BCExtension implements BCImplementation {
             collectedIds: [] as string[],
             genre: genre.path,
             folderUrl: "",
-            eventUrl: "",
           },
         },
         name: genre.value,
@@ -822,40 +889,46 @@ export class BCExtension implements BCImplementation {
   }
 
   /** Folders hub: community-curated collections, each a listings page. */
+  /** Community-curated comic folders, from the /folder/ hub. */
   async getFoldersSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const $ = await this.fetchCheerio({
-      url: new URLBuilder(baseUrl).addPath("folder").addPath("").build(),
-      method: "GET",
-    });
+    return this.cachedSectionItems(
+      "bc_folders_items",
+      6 * 60 * 60 * 1000,
+      async () => {
+        const $ = await this.fetchCheerio({
+          url: new URLBuilder(baseUrl).addPath("folder").addPath("").build(),
+          method: "GET",
+        });
 
-    const items: DiscoverSectionItem[] = [];
-    $("a.folder-tile__link").each((_, element) => {
-      const tile = $(element);
-      const href = tile.attr("href");
-      if (!href) return;
-      const name = tile.find(".folder-tile__title").text().trim();
-      const meta = tile.find(".folder-tile__meta").text().trim();
-      if (!name) return;
-      items.push({
-        type: "genresCarouselItem" as const,
-        searchQuery: {
-          title: "",
-          metadata: {
-            page: 1,
-            collectedIds: [] as string[],
-            genre: "",
-            folderUrl: absoluteUrl(href),
-            eventUrl: "",
-          },
-        },
-        name,
-        metadata: { page: 1 },
-      });
-    });
-
-    return { items };
+        const items: DiscoverSectionItem[] = [];
+        $("a.folder-tile__link").each((_, element) => {
+          const tile = $(element);
+          const href = tile.attr("href");
+          if (!href) return;
+          const name = tile.find(".folder-tile__title").text().trim();
+          const meta = tile.find(".folder-tile__meta").text().trim();
+          if (!name) return;
+          items.push({
+            type: "genresCarouselItem" as const,
+            searchQuery: {
+              title: "",
+              metadata: {
+                page: 1,
+                collectedIds: [] as string[],
+                genre: "",
+                folderUrl: absoluteUrl(href),
+                readingOrderUrl: "",
+              },
+            },
+            name,
+            metadata: { page: 1 },
+          });
+        });
+        return items;
+      },
+    );
   }
 
 
