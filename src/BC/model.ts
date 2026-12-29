@@ -5,4 +5,8 @@ export interface Metadata extends JSONObject {
   collectedIds?: string[];
   /** Genre path (as used in /genres/<path> URLs) when a genre filter is set. */
   genre?: string;
+  /** Absolute folder listings URL when browsing a folder. */
+  folderUrl?: string;
+  /** Absolute event guide URL when browsing an event. */
+  eventUrl?: string;
 }

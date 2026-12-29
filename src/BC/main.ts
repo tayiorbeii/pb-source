@@ -157,20 +157,64 @@ export class BCExtension implements BCImplementation {
     query: SearchQuery<Metadata>,
     metadata: Metadata | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
+    // query.metadata carries the chip/filter payload (genre, folder, event);
+    // the `metadata` parameter is pagination state from the previous page.
     const page = metadata?.page ?? 1;
 
-    // Genre filter from the browse filter sheet: list the genre page.
-    if (metadata?.genre) {
+    // Compile pagination metadata with every key present (bridge rule).
+    const nextPageMetadata = (): Metadata => ({
+      page: page + 1,
+      collectedIds: [],
+      genre: query.metadata?.genre ?? "",
+      folderUrl: query.metadata?.folderUrl ?? "",
+      eventUrl: query.metadata?.eventUrl ?? "",
+    });
+
+    if (query.metadata?.folderUrl) {
+      const url = new URLBuilder(query.metadata.folderUrl);
+      if (page > 1) {
+        url.addPath("page").addPath(page.toString());
+      }
+      const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
+      const items = parseFolderPosters($);
+      return {
+        items,
+        ...($("a.pagination__pages, .pagination__pages a").length > 0 || hasNextPage($)
+          ? { metadata: nextPageMetadata() }
+          : {}),
+      };
+    }
+
+    if (query.metadata?.eventUrl) {
+      const url = new URLBuilder(query.metadata.eventUrl);
+      if (page > 1) {
+        url.addPath("page").addPath(page.toString());
+      }
+      const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
+      const items = parseEventComicLinks($);
+      return {
+        items,
+        ...($("a.pagination__pages, .pagination__pages a").length > 0 || hasNextPage($)
+          ? { metadata: nextPageMetadata() }
+          : {}),
+      };
+    }
+
+    if (query.metadata?.genre) {
       const url = new URLBuilder(baseUrl)
         .addPath("genres")
-        .addPath(metadata.genre);
+        .addPath(query.metadata.genre);
       if (page > 1) {
         url.addPath("page").addPath(page.toString());
       }
       const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
       return {
         items: this.parseReadedList($),
-        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+        ...(
+          hasNextPage($)
+            ? { metadata: nextPageMetadata() }
+            : {}
+        ),
       };
     }
 
@@ -665,16 +709,20 @@ export class BCExtension implements BCImplementation {
     return {
       items: genres.map((genre) => ({
         type: "genresCarouselItem" as const,
-        // The app reads `filters` at runtime even though this alpha's
-        // SearchQuery typing no longer declares it.
+        // The chip payload lands in getSearchResults as query.metadata.
+        // Compile every key (bridge rule: no undefined keys).
         searchQuery: {
           title: "",
-          filters: [
-            { id: "genres", value: { [`${baseUrl}/genres/${genre.path}`]: "included" } },
-          ],
-        } as unknown as SearchQuery<Metadata>,
+          metadata: {
+            page: 1,
+            collectedIds: [] as string[],
+            genre: genre.path,
+            folderUrl: "",
+            eventUrl: "",
+          },
+        },
         name: genre.value,
-        metadata: metadata ? { page: metadata.page } : undefined,
+        metadata: { page: 1 },
       })),
     };
   }
@@ -709,10 +757,16 @@ export class BCExtension implements BCImplementation {
         type: "genresCarouselItem" as const,
         searchQuery: {
           title: "",
-          filters: [{ id: "folders", value: { [absoluteUrl(href)]: "included" } }],
-        } as unknown as SearchQuery<Metadata>,
+          metadata: {
+            page: 1,
+            collectedIds: [] as string[],
+            genre: "",
+            folderUrl: absoluteUrl(href),
+            eventUrl: "",
+          },
+        },
         name,
-        metadata: undefined,
+        metadata: { page: 1 },
       });
     });
 
@@ -740,51 +794,22 @@ export class BCExtension implements BCImplementation {
         type: "genresCarouselItem" as const,
         searchQuery: {
           title: "",
-          filters: [{ id: "events", value: { [absoluteUrl(href)]: "included" } }],
-        } as unknown as SearchQuery<Metadata>,
+          metadata: {
+            page: 1,
+            collectedIds: [] as string[],
+            genre: "",
+            folderUrl: "",
+            eventUrl: absoluteUrl(href),
+          },
+        },
         name,
-        metadata: undefined,
+        metadata: { page: 1 },
       });
     });
 
     return { items };
   }
 
-  /**
-   * Backing for the Genres / Folders / Events carousels: each item carries
-   * the listing URL (genre page, folder page, or event guide) which is
-   * fetched and parsed into comic results here.
-   */
-  async getGenreSearchQuery(
-    genreId: string,
-    metadata: { page?: number; collectedIds?: string[] } | undefined,
-  ): Promise<PagedResults<SearchResultItem>> {
-    const page = metadata?.page ?? 1;
-
-    const url = new URLBuilder(genreId);
-    if (page > 1) {
-      url.addPath("page").addPath(page.toString());
-    }
-
-    const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
-
-    if (genreId.includes("/folder/")) {
-      return {
-        items: parseFolderPosters($),
-        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
-      };
-    }
-    if (genreId.includes("/event/")) {
-      return {
-        items: parseEventComicLinks($),
-        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
-      };
-    }
-    return {
-      items: this.parseReadedList($),
-      metadata: hasNextPage($) ? { page: page + 1 } : undefined,
-    };
-  }
 
   getMangaShareUrl(mangaId: string): string {
     return mangaUrl(mangaId);
@@ -810,6 +835,56 @@ export class BCExtension implements BCImplementation {
       changeset.additions,
       changeset.deletions,
     );
+  }
+
+  // Managed collections API v2 (newer app builds call these; the v1 methods
+  // above are kept for older builds). Same reading-order engine underneath.
+
+  async getManagedCollections(): Promise<ManagedCollection[]> {
+    return getReadingOrderConfigs();
+  }
+
+  async getManagedCollectionItems(
+    collections: { id: string; title: string }[],
+  ): Promise<{ collectionId: string; items: SourceManga[] }[]> {
+    const configs = await getReadingOrderConfigs();
+    const items: { collectionId: string; items: SourceManga[] }[] = [];
+    for (const collection of collections) {
+      const config = configs.find((c) => c.id === collection.id);
+      items.push({
+        collectionId: collection.id,
+        items: config
+          ? await getOrderedSeries(config, (request) => this.fetchCheerio(request))
+          : [],
+      });
+    }
+    return items;
+  }
+
+  async applyManagedCollectionChanges(
+    changes: {
+      id: string;
+      type: "add" | "remove" | "move";
+      to?: { id: string; title: string };
+      from?: { id: string; title: string };
+      sourceManga: SourceManga;
+    }[],
+  ): Promise<{ changeId: string; reason: string }[]> {
+    const failures: { changeId: string; reason: string }[] = [];
+    for (const change of changes) {
+      try {
+        if (change.type === "add" && change.to) {
+          commitReadingOrderChanges(change.to.id, [change.sourceManga], []);
+        } else if (change.type === "remove" && change.from) {
+          commitReadingOrderChanges(change.from.id, [], [change.sourceManga]);
+        } else {
+          failures.push({ changeId: change.id, reason: "move is not supported for reading orders" });
+        }
+      } catch (error) {
+        failures.push({ changeId: change.id, reason: String(error) });
+      }
+    }
+    return failures;
   }
 
   async getSettingsForm(): Promise<Form> {
