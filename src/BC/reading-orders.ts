@@ -285,6 +285,12 @@ export async function getOrderedSeries(
 
     // Resume where a previous call stopped, and only spend a bounded number
     // of searches per call so the app bridge never times out.
+    // Caches written by earlier releases lack newer fields; normalize them
+    // before anything reads them.
+    if (!cache.covers) cache.covers = {};
+    if (!cache.titles) cache.titles = {};
+    if (cache.searchedUpTo === undefined) cache.searchedUpTo = 0;
+
     let searched = 0;
     for (let gi = cache.searchedUpTo ?? 0; gi < groups.length && searched < SEARCH_BUDGET_PER_CALL; gi++, searched++) {
       const group = groups[gi];
