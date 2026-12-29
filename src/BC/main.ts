@@ -1,0 +1,882 @@
+import {
+  Chapter,
+  ChapterDetails,
+  ChapterProviding,
+  Cookie,
+  CloudflareBypassRequestProviding,
+  CookieStorageInterceptor,
+  CloudflareError,
+  ContentRating,
+  DiscoverSection,
+  DiscoverSectionItem,
+  DiscoverSectionProviding,
+  DiscoverSectionType,
+  Extension,
+  MangaProviding,
+  PagedResults,
+  Request,
+  SearchQuery,
+  SearchResultItem,
+  SearchResultsProviding,
+  SourceManga,
+  TagSection,
+} from "@paperback/types";
+import * as cheerio from "cheerio";
+import { CheerioAPI } from "cheerio";
+import { URLBuilder } from "../utils/url-builder/base";
+import { CaveInterceptor } from "./interceptors";
+import { Metadata } from "./model";
+import { decodeUrl } from "../utils/base64-url";
+import { sha256FirstWord } from "../utils/sha256";
+
+// Stored base64-encoded so the domain is not plain text in the bundle and
+// can be rotated in one place if the site moves.
+const ENCODED_BASE_URL = "aHR0cHM6Ly9iYXRjYXZlLmJpeg==";
+const baseUrl = decodeUrl(ENCODED_BASE_URL);
+
+type BCImplementation = Extension &
+  SearchResultsProviding &
+  MangaProviding &
+  ChapterProviding &
+  CloudflareBypassRequestProviding &
+  DiscoverSectionProviding;
+
+export class BCExtension implements BCImplementation {
+  requestManager = new CaveInterceptor("main");
+  cookieStorageInterceptor = new CookieStorageInterceptor({
+    storage: "stateManager",
+  });
+
+  async initialise(): Promise<void> {
+    this.requestManager.registerInterceptor();
+    this.cookieStorageInterceptor.registerInterceptor();
+    await this.syncWebViewUserAgent();
+  }
+
+  /**
+   * cf_clearance cookies issued by the Cloudflare bypass are bound to the
+   * exact user agent of the web view that solved the challenge. Schedule our
+   * requests with that same user agent, or Cloudflare rejects everything and
+   * images stop loading.
+   */
+  private async syncWebViewUserAgent(): Promise<void> {
+    try {
+      const { result } = await Application.executeInWebView({
+        source: {
+          html: "<!doctype html><html><head></head><body></body></html>",
+          baseUrl: `${baseUrl}/`,
+          loadCSS: false,
+          loadImages: false,
+        },
+        inject: "return navigator.userAgent;",
+        storage: { cookies: [] },
+      });
+      if (typeof result === "string" && result.trim()) {
+        this.requestManager.setUserAgent(result.trim());
+      }
+    } catch {
+    }
+  }
+
+  async getDiscoverSections(): Promise<DiscoverSection[]> {
+    return [
+      {
+        id: "popular_section",
+        title: "Popular",
+        type: DiscoverSectionType.featured,
+      },
+      {
+        id: "catalogue_section",
+        title: "Catalogue",
+        type: DiscoverSectionType.simpleCarousel,
+      },
+      {
+        id: "new_comic_section",
+        title: "New Comics",
+        type: DiscoverSectionType.simpleCarousel,
+      },
+      { id: "genres", title: "Genres", type: DiscoverSectionType.genres },
+    ];
+  }
+
+  async getDiscoverSectionItems(
+    section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    switch (section.id) {
+      case "popular_section":
+        return this.getPopularSectionItems(section);
+      case "catalogue_section":
+        return this.getCatalogueSectionItems(section);
+      case "new_comic_section":
+        return this.getNewComicsSectionItems(section);
+      case "genres":
+        return this.getGenreSectionItems(section);
+      default:
+        return { items: [] };
+    }
+  }
+
+  async getSearchResults(
+    query: SearchQuery<Metadata>,
+    metadata: Metadata | undefined,
+  ): Promise<PagedResults<SearchResultItem>> {
+    const page = metadata?.page ?? 1;
+
+    // Example URL: <base>/search/invincible
+    // With PAGE: <base>/search/invincible/page/2/
+    // DOES NOT WORK WITH NO TITLE: <base>/search/
+
+    if (!query.title) {
+      const catalogueResults = await this.getCatalogueSectionItems(
+        {
+          id: "catalogue_section",
+          title: "",
+          type: DiscoverSectionType.simpleCarousel,
+        },
+        metadata,
+      );
+      return {
+        items: catalogueResults.items
+          .map((item) => {
+            if (item.type === "simpleCarouselItem") {
+              const searchItem: SearchResultItem = {
+                mangaId: item.mangaId,
+                title: item.title,
+                imageUrl: item.imageUrl,
+                subtitle: item.subtitle,
+                metadata: item.metadata,
+              };
+              return searchItem;
+            }
+            return null;
+          })
+          .filter((item): item is SearchResultItem => item !== null),
+        metadata: catalogueResults.metadata,
+      };
+    }
+
+    let $ = await this.fetchCheerio({ url: this.buildSearchUrl(query.title, page), method: "GET" });
+    let searchResults = this.parseReadedList($);
+
+    if (searchResults.length === 0) {
+      const relaxed = relaxSearchTitle(query.title);
+      if (relaxed && relaxed !== query.title) {
+        $ = await this.fetchCheerio({ url: this.buildSearchUrl(relaxed, page), method: "GET" });
+        searchResults = this.parseReadedList($);
+      }
+    }
+
+    return {
+      items: searchResults,
+      metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+    };
+  }
+
+  buildSearchUrl(title: string, page: number): string {
+    const urlBuilder = new URLBuilder(baseUrl).addPath("search").addPath(title, true);
+
+    if (page > 1) {
+      urlBuilder.addPath("page").addPath(page.toString());
+    }
+
+    return urlBuilder.build();
+  }
+
+  parseReadedList($: CheerioAPI): SearchResultItem[] {
+    const searchResults: SearchResultItem[] = [];
+
+    $(".readed").each((_, element) => {
+      const unit = $(element);
+      const infoLink = unit.find(".readed__title a");
+      const title = infoLink.text().trim();
+      const imgEl = unit.find(".readed__img img");
+      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
+      const mangaId = parseMangaId(infoLink.attr("href"));
+      const latestChapterText = unit.find(".readed__info li:last-child").text().trim();
+      const latestChapter = latestChapterText
+        .replace("Last issue:", "")
+        .trim()
+        .replace(/.*#(\d+).*/, "#$1");
+
+      if (!mangaId) return;
+
+      searchResults.push({
+        mangaId: mangaId,
+        imageUrl: image,
+        title: title,
+        subtitle: latestChapter,
+        metadata: undefined,
+      });
+    });
+
+    return searchResults;
+  }
+
+  async getMangaDetails(mangaId: string): Promise<SourceManga> {
+    // Expected mangaId: 6975-invincible-2003
+    const request = { url: mangaUrl(mangaId), method: "GET" };
+
+    const $ = await this.fetchCheerio(request);
+
+    const title = $("h1").first().text().trim();
+    const image = absoluteUrl($(".page__poster img").attr("src"));
+    const description = $(".page__text").text().trim();
+
+    const ratingMatch = /(\d+(\.\d+)?)/.exec($(".page__poster-rating-score").first().text());
+    const rating = ratingMatch ? parseFloat(ratingMatch[1]) : 0;
+
+    const statusText = $(".page__list li")
+      .filter((_, el) => $(el).text().includes("Release type"))
+      .first()
+      .text()
+      .toLowerCase();
+
+    const status = statusText.includes("completed")
+      ? "COMPLETED"
+      : statusText.includes("ongoing")
+        ? "ONGOING"
+        : "UNKNOWN";
+
+    const tags: TagSection[] = [];
+    const genres: string[] = [];
+
+    $(".page__tags a").each((_, element) => {
+      genres.push($(element).text().trim());
+    });
+
+    if (genres.length > 0) {
+      tags.push({
+        id: "genres",
+        title: "Genres",
+        tags: genres.map((genre) => ({
+          id: genre.toLowerCase().replace(/[^a-z0-9]/g, ""),
+          title: genre,
+        })),
+      });
+    }
+
+    return {
+      mangaId: mangaId,
+      mangaInfo: {
+        primaryTitle: title,
+        secondaryTitles: [],
+        thumbnailUrl: image,
+        synopsis: description,
+        rating: rating,
+        contentRating: ContentRating.EVERYONE,
+        status: status,
+        tagGroups: tags,
+      },
+    };
+  }
+
+  async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    // Expected mangaId format: 6975-invincible-2003
+    const request = {
+      url: mangaUrl(sourceManga.mangaId),
+      method: "GET",
+    };
+    const $ = await this.fetchCheerio(request);
+    const chapters: Chapter[] = [];
+
+    const chapterScript =
+      $(".page__chapters-list script")
+        .filter((_, el) => {
+          const content = $(el).html();
+          return content ? content.includes("__DATA__") : false;
+        })
+        .first()
+        .html() || "";
+
+    const jsonMatch = chapterScript.match(/window\.__DATA__\s*=\s*({[\s\S]*?});/);
+    const jsonData = jsonMatch ? jsonMatch[1] : null;
+
+    interface ChapterData {
+      id: number;
+      title?: string;
+      posi: number;
+      date?: string;
+    }
+
+    interface ParsedData {
+      chapters?: ChapterData[];
+    }
+
+    try {
+      if (!jsonData) throw new Error("No JSON data found");
+
+      const parsedData: ParsedData = JSON.parse(jsonData) as ParsedData;
+
+      if (parsedData.chapters) {
+        parsedData.chapters.forEach((chapter: ChapterData) => {
+          if (chapter.id && typeof chapter.id === "number") {
+            chapters.push({
+              chapterId: chapter.id.toString(),
+              title: chapter.title?.trim() || `Chapter ${chapter.posi}`,
+              sourceManga,
+              chapNum: chapter.posi,
+              publishDate: parsePublishDate(chapter.date),
+              volume: 0,
+              langCode: "🇬🇧",
+            });
+          } else {
+            console.error(`Invalid Chapter`);
+          }
+        });
+      }
+    } catch (err) {
+      console.error("Error parsing JSON data:", err);
+    }
+
+    return chapters;
+  }
+
+  async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    // news_id = numeric mangaId prefix, chapter_id = chapterId.
+    const newsId = parseNewsId(chapter.sourceManga.mangaId);
+    if (!newsId) {
+      throw new Error(`Could not read a news id from mangaId "${chapter.sourceManga.mangaId}"`);
+    }
+
+    try {
+      // The reader page at /reader/<news_id>/<chapter_id> carries the
+      // window.__DATA__ payload with the page list and, for multi-page
+      // chapters, the proof-of-work seed needed to unlock the images.
+      const request = {
+        url: `${baseUrl}/reader/${newsId}/${chapter.chapterId}`,
+        method: "GET",
+      };
+
+      const [response, data] = await Application.scheduleRequest(request);
+      const html = Application.arrayBufferToUTF8String(data);
+      this.checkCloudflare(response.status, html);
+
+      const jsonData = /window\.__DATA__\s*=\s*({[\s\S]*?});/.exec(html)?.[1];
+      if (!jsonData) {
+        throw new Error("Reader page did not include chapter data");
+      }
+      const readerData = JSON.parse(jsonData) as BCReaderData;
+
+      let images = (readerData.images ?? []).map(absoluteUrl);
+
+      // Multi-page chapters hide their image list behind a SHA-256
+      // proof-of-work: solve the seed from __DATA__ and exchange it for the
+      // signed image URLs on the image host.
+      if (readerData.rk && (readerData.pages ?? 0) > 1) {
+        const hydrated = await this.hydrateChapter(readerData, newsId, chapter.chapterId);
+        if (hydrated.length > 0) {
+          images = hydrated.map(absoluteUrl);
+        }
+      }
+
+      const pages = images.filter((page) => page);
+      if (pages.length === 0) {
+        throw new Error("No page images were returned for this chapter");
+      }
+
+      return {
+        id: chapter.chapterId,
+        mangaId: chapter.sourceManga.mangaId,
+        pages,
+      };
+    } catch (error) {
+      console.error("Error fetching chapter details:", error);
+      throw error;
+    }
+  }
+
+  /**
+   * Solves the reader proof-of-work and exchanges the solution for the
+   * signed image list, mirroring the site reader's hydrateChapter():
+   * POST /engine/ajax/controller.php?mod=api&action=reader/getChapterData
+   * with {news_id, chapter_id, rk, rn (salt), rs (nonce), rp, hydrate: 1}.
+   */
+  private async hydrateChapter(
+    readerData: BCReaderData,
+    newsId: string,
+    chapterId: string,
+  ): Promise<string[]> {
+    const difficulty = Math.max(8, Math.min(14, parseInt(String(readerData.rv ?? ""), 10) || 11));
+    const type = readerData.rp === "e" ? "e" : "r";
+    const salt = randomHex(16);
+    const nonce = solveProofOfWork(readerData.rk as string, salt, type, difficulty);
+
+    const request = {
+      url: `${baseUrl}/engine/ajax/controller.php?mod=api&action=reader/getChapterData`,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        news_id: newsId,
+        chapter_id: chapterId,
+        rk: readerData.rk,
+        rn: salt,
+        rs: String(nonce),
+        rp: type,
+        hydrate: 1,
+      }),
+    };
+
+    const [response, data] = await Application.scheduleRequest(request);
+    if (response.status === 503 || response.status === 403) {
+      throw new CloudflareError({
+        url: baseUrl,
+        method: "GET",
+        headers: { referer: baseUrl, origin: baseUrl },
+      } as Request);
+    }
+
+    const parsed = JSON.parse(Application.arrayBufferToUTF8String(data)) as {
+      success?: boolean;
+      error?: string;
+      data?: { images?: string[]; pages?: number };
+    };
+
+    if (parsed.success === false) {
+      throw new Error(parsed.error ?? "Chapter data request was rejected");
+    }
+
+    return parsed.data?.images ?? [];
+  }
+
+  private checkCloudflare(status: number, html: string): void {
+    if (
+      status === 503 ||
+      status === 403 ||
+      isBotCheckPage(html)
+    ) {
+      throw new CloudflareError({
+        url: baseUrl,
+        method: "GET",
+        headers: { referer: baseUrl, origin: baseUrl },
+      } as Request);
+    }
+  }
+
+  async getCatalogueSectionItems(
+    _section: DiscoverSection,
+    metadata?: Metadata,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const page = metadata?.page ?? 1;
+    const collectedIds = metadata?.collectedIds ?? [];
+
+    const urlBuilder = new URLBuilder(baseUrl).addPath("comix/");
+
+    if (page > 1) {
+      urlBuilder.addPath("page").addPath(page.toString());
+    }
+
+    const request = {
+      url: urlBuilder.build(),
+      method: "GET",
+    };
+
+    const $ = await this.fetchCheerio(request);
+    const items: DiscoverSectionItem[] = [];
+
+    $("#dle-content .readed").each((_, element) => {
+      const unit = $(element);
+      const infoLink = unit.find(".readed__title a");
+      const title = infoLink.text().trim();
+      const imgEl = unit.find(".readed__img img");
+      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
+      const mangaId = parseMangaId(infoLink.attr("href"));
+      const latestChapterText = unit.find(".readed__info li:last-child").text().trim();
+      const latestChapter = latestChapterText.replace("Last issue:", "").trim();
+
+      if (title && mangaId && !collectedIds.includes(mangaId)) {
+        collectedIds.push(mangaId);
+        items.push(
+          createDiscoverSectionItem({
+            id: mangaId,
+            image: image,
+            title: title,
+            subtitle: latestChapter,
+            type: "simpleCarouselItem",
+          }),
+        );
+      }
+    });
+
+    return {
+      items: items,
+      metadata: hasNextPage($) ? { page: page + 1, collectedIds } : undefined,
+    };
+  }
+
+  async getPopularSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const metadata: Metadata = { page: 1, collectedIds: [] };
+    const page = metadata?.page ?? 1;
+    const collectedIds = metadata?.collectedIds ?? [];
+
+    const request = {
+      url: baseUrl,
+      method: "GET",
+    };
+
+    const $ = await this.fetchCheerio(request);
+    const items: DiscoverSectionItem[] = [];
+
+    $(".poster.grid-item").each((_, element) => {
+      const unit = $(element);
+      const title = unit.find(".poster__title").text().trim();
+      const imgEl = unit.find(".poster__img img");
+      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
+      const mangaId = parseMangaId(unit.attr("href"));
+      const rating = unit.find(".poster__label--rate").text().trim();
+
+      if (title && mangaId && !collectedIds.includes(mangaId)) {
+        collectedIds.push(mangaId);
+        items.push({
+          mangaId: mangaId,
+          imageUrl: image,
+          title: title,
+          supertitle: `Rating: ${rating}`,
+          type: "featuredCarouselItem",
+        });
+      }
+    });
+
+    const hasNextPage = !!$(".panel-page-number .page-blue").next().length;
+
+    return {
+      items: items,
+      metadata: hasNextPage ? { page: page + 1, collectedIds } : undefined,
+    };
+  }
+
+  async getNewComicsSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const metadata: Metadata = { page: 1, collectedIds: [] };
+    const page = metadata?.page ?? 1;
+    const collectedIds = metadata?.collectedIds ?? [];
+
+    const request = {
+      url: page > 1 ? `${baseUrl}/page/${page}/` : `${baseUrl}/`,
+      method: "GET",
+    };
+
+    const $ = await this.fetchCheerio(request);
+    const items: DiscoverSectionItem[] = [];
+
+    // Use the content container's id so we only target the current list
+    $("#content-load .latest.grid-item").each((_, element) => {
+      const unit = $(element);
+      // Target the anchor inside .latest__title to keep inner icons out of the title text
+      const title = unit.find(".latest__title a").clone().children().remove().end().text().trim();
+      const imgEl = unit.find(".latest__img img");
+      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
+      // Grab the href from the title anchor rather than using closest()
+      const mangaId = parseMangaId(unit.find(".latest__title a").attr("href"));
+      const latestChapter = unit.find(".latest__chapter a").text().trim();
+
+      if (title && mangaId && !collectedIds.includes(mangaId)) {
+        collectedIds.push(mangaId);
+        items.push(
+          createDiscoverSectionItem({
+            id: mangaId,
+            image: image,
+            title: title,
+            subtitle: latestChapter,
+            type: "simpleCarouselItem",
+          }),
+        );
+      }
+    });
+
+    const hasNextPage = !!$(".pagination__btn-loader a").length;
+
+    return {
+      items: items,
+      metadata: hasNextPage ? { page: page + 1, collectedIds } : undefined,
+    };
+  }
+
+  async getGenreSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const metadata = { page: 1, collectedIds: [] };
+    // Path segment kept URL-encoded exactly as the site expects it.
+    const genres: { path: string; value: string }[] = [
+      { path: "Action", value: "Action" },
+      { path: "Adventure", value: "Adventure" },
+      { path: "Anthology", value: "Anthology" },
+      { path: "Anthropomorphic", value: "Anthropomorphic" },
+      { path: "Biography", value: "Biography" },
+      { path: "Children", value: "Children" },
+      { path: "Comedy", value: "Comedy" },
+      { path: "Crime", value: "Crime" },
+      { path: "Drama", value: "Drama" },
+      { path: "Family", value: "Family" },
+      { path: "Fantasy", value: "Fantasy" },
+      { path: "Fighting", value: "Fighting" },
+      { path: "Graphic%20Novels", value: "Graphic Novels" },
+      { path: "Historical", value: "Historical" },
+      { path: "Horror", value: "Horror" },
+      { path: "Leading%20Ladies", value: "Leading Ladies" },
+      { path: "LGBTQ", value: "LGBTQ" },
+      { path: "Literature", value: "Literature" },
+      { path: "Manga", value: "Manga" },
+      { path: "Martial%20Arts", value: "Martial Arts" },
+      { path: "Mature", value: "Mature" },
+      { path: "Military", value: "Military" },
+      { path: "Mini-Series", value: "Mini-Series" },
+      { path: "Movies%20%26amp%3B%20TV", value: "Movies & TV" },
+      { path: "Music", value: "Music" },
+      { path: "Mystery", value: "Mystery" },
+      { path: "Mythology", value: "Mythology" },
+      { path: "Personal", value: "Personal" },
+      { path: "Political", value: "Political" },
+      { path: "Post-Apocalyptic", value: "Post-Apocalyptic" },
+      { path: "Psychological", value: "Psychological" },
+      { path: "Pulp", value: "Pulp" },
+      { path: "Religious", value: "Religious" },
+      { path: "Robots", value: "Robots" },
+      { path: "Romance", value: "Romance" },
+      { path: "School%20Life", value: "School Life" },
+      { path: "Sci-Fi", value: "Sci-Fi" },
+      { path: "Slice%20of%20Life", value: "Slice of Life" },
+      { path: "Sport", value: "Sport" },
+      { path: "Spy", value: "Spy" },
+      { path: "Superhero", value: "Superhero" },
+      { path: "Supernatural", value: "Supernatural" },
+      { path: "Suspense", value: "Suspense" },
+      { path: "Thriller", value: "Thriller" },
+      { path: "Vampires", value: "Vampires" },
+      { path: "Video%20Games", value: "Video Games" },
+      { path: "War", value: "War" },
+      { path: "Western", value: "Western" },
+      { path: "Zombies", value: "Zombies" },
+    ];
+
+    return {
+      items: genres.map((genre) => ({
+        type: "genresCarouselItem" as const,
+        searchQuery: {
+          title: "",
+          filters: [
+            { id: "genres", value: { [`${baseUrl}/genres/${genre.path}`]: "included" } },
+          ],
+        },
+        name: genre.value,
+        metadata: metadata ? { page: metadata.page } : undefined,
+      })),
+    };
+  }
+  async getGenreSearchQuery(
+    genreId: string,
+    metadata: { page?: number; collectedIds?: string[] } | undefined,
+  ): Promise<PagedResults<SearchResultItem>> {
+    const page = metadata?.page ?? 1;
+
+    const request = {
+      url: genreId,
+      method: "GET",
+    };
+
+    const $ = await this.fetchCheerio(request);
+
+    return {
+      items: this.parseReadedList($),
+      metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+    };
+  }
+
+  getMangaShareUrl(mangaId: string): string {
+    return mangaUrl(mangaId);
+  }
+
+  async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+    for (const cookie of this.cookieStorageInterceptor.cookies) {
+      this.cookieStorageInterceptor.deleteCookie(cookie);
+    }
+
+    for (const cookie of cookies) {
+      if (cookie.expires && cookie.expires.getTime() <= Date.now()) {
+        continue;
+      }
+      this.cookieStorageInterceptor.setCookie(cookie);
+    }
+  }
+
+  async fetchCheerio(request: Request): Promise<CheerioAPI> {
+    const [response, data] = await Application.scheduleRequest(request);
+    const html = Application.arrayBufferToUTF8String(data);
+
+    this.checkCloudflare(response.status, html);
+
+    return cheerio.load(html);
+  }
+}
+
+/**
+ * Shape of the reader page's window.__DATA__ payload. Only the fields the
+ * source consumes are typed; the site ships more.
+ */
+interface BCReaderData {
+  news_id?: number | string;
+  chapter_id?: number | string;
+  pages?: number;
+  images?: string[];
+  /** Proof-of-work seed (hex). */
+  rk?: string;
+  /** Proof-of-work difficulty (leading zero bits, 8..14). */
+  rv?: number | string;
+  /** Proof-of-work variant ("e" or "r"). */
+  rp?: string;
+}
+
+/**
+ * Mirrors the site reader's proof-of-work: find the nonce where the first
+ * 32-bit word of SHA-256("<seed>|<salt>|<type>|<nonce>") has `difficulty`
+ * leading zero bits. Difficulty is clamped to 8..14, so a solve takes at
+ * most ~16k hashes.
+ */
+function solveProofOfWork(seed: string, salt: string, type: string, difficulty: number): number {
+  const prefix = `${seed}|${salt}|${type}|`;
+  let nonce = 0;
+  for (;;) {
+    for (let batch = 0; batch < 256; batch++, nonce++) {
+      const first = sha256FirstWord(prefix + nonce);
+      const passes = difficulty >= 32 ? first === 0 : first >>> (32 - difficulty) === 0;
+      if (passes) {
+        return nonce;
+      }
+    }
+  }
+}
+
+/** 16-character lowercase hex string, like the site's _bcRandHex(16). */
+function randomHex(length: number): string {
+  let hex = "";
+  while (hex.length < length) {
+    hex += Math.floor(Math.random() * 256)
+      .toString(16)
+      .padStart(2, "0");
+  }
+  return hex.slice(0, length);
+}
+
+function parseMangaId(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  const slug = cleanMangaId(href);
+  return slug.length > 0 ? toMangaId(slug) : undefined;
+}
+
+const SAFE_ID = /^[A-Za-z0-9-]+$/;
+const ENCODED_ID = /^(\d*)-?hx-([0-9a-f]+)$/i;
+
+function toMangaId(slug: string): string {
+  if (SAFE_ID.test(slug)) return slug;
+
+  const newsId = /^(\d+)-/.exec(slug)?.[1] ?? "";
+  const rest = newsId ? slug.slice(newsId.length + 1) : slug;
+  return `${newsId}-hx-${toHex(rest)}`;
+}
+
+function toSlug(mangaId: string): string {
+  const id = cleanMangaId(mangaId);
+  const match = ENCODED_ID.exec(id);
+  if (!match) return id;
+
+  const rest = fromHex(match[2]);
+  return match[1] ? `${match[1]}-${rest}` : rest;
+}
+
+function toHex(value: string): string {
+  let hex = "";
+  for (let i = 0; i < value.length; i++) {
+    hex += value.charCodeAt(i).toString(16).padStart(4, "0");
+  }
+  return hex;
+}
+
+function fromHex(hex: string): string {
+  let value = "";
+  for (let i = 0; i + 4 <= hex.length; i += 4) {
+    value += String.fromCharCode(parseInt(hex.slice(i, i + 4), 16));
+  }
+  return value;
+}
+
+function cleanMangaId(mangaId: string): string {
+  return mangaId
+    .trim()
+    .replace(/^https?:/i, "")
+    .replace(/^\/\/[^/]+/, "")
+    .replace(/[?#].*$/, "")
+    .replace(/^\/+/, "")
+    .replace(/\.html?$/i, "")
+    .replace(/\/+$/, "")
+    .trim();
+}
+
+function mangaUrl(mangaId: string): string {
+  const path = toSlug(mangaId).split("/").map(encodeURIComponent).join("/");
+  return `${baseUrl}/${path}.html`;
+}
+
+function parseNewsId(mangaId: string): string | undefined {
+  return /^(\d+)/.exec(toSlug(mangaId))?.[1];
+}
+
+function absoluteUrl(raw: string | undefined): string {
+  const url = (raw ?? "").replace(/\\\//g, "/").trim();
+  if (!url) return "";
+  if (/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith("//")) return `https:${url}`;
+  return `${baseUrl}/${url.replace(/^\/+/, "")}`;
+}
+
+function isBotCheckPage(html: string): boolean {
+  return (
+    /\.open\(\s*["']POST["']\s*,\s*["']\/_v["']/.test(html) ||
+    (html.includes("pow_nonce") && html.includes("pow_hash"))
+  );
+}
+
+function parsePublishDate(date: string | undefined): Date | undefined {
+  const match = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec((date ?? "").trim());
+  if (!match) return undefined;
+
+  const [, day, month, year] = match;
+  return new Date(`${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`);
+}
+
+function hasNextPage($: CheerioAPI): boolean {
+  const currentPage = parseInt($(".pagination__pages > span").first().text()) || 1;
+  return (
+    $(".pagination__pages > a").filter((_, el) => {
+      const pageNum = parseInt($(el).text());
+      return !isNaN(pageNum) && pageNum > currentPage;
+    }).length > 0
+  );
+}
+
+function relaxSearchTitle(title: string): string {
+  return title
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function createDiscoverSectionItem(options: {
+  id: string;
+  image: string;
+  title: string;
+  subtitle?: string;
+  type: "simpleCarouselItem";
+}): DiscoverSectionItem {
+  return {
+    type: options.type,
+    mangaId: options.id,
+    imageUrl: options.image,
+    title: options.title,
+    subtitle: options.subtitle,
+    metadata: undefined,
+  };
+}
+
+export const BC = new BCExtension();
