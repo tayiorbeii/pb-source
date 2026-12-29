@@ -36,8 +36,6 @@ export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
 
     request.headers = {
       ...request.headers,
-      // An explicitly set referer (e.g. the comic or reader page) wins.
-      referer: request.headers?.referer ?? this.readerReferer ?? `${base}/`,
       "user-agent": this.userAgentOverride ?? (await Application.getDefaultUserAgent()),
       accept: isImage ? IMAGE_ACCEPT : HTML_ACCEPT,
       "accept-language": "en-US,en;q=0.9",
@@ -48,6 +46,16 @@ export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
       "sec-fetch-mode": isImage ? "no-cors" : "navigate",
       "sec-fetch-site": isImage ? (onCdn ? "same-site" : "same-origin") : "same-origin",
     };
+
+    if (isImage && onCdn) {
+      // The CDN edge rejects requests that combine a Referer header with a
+      // browser user agent (soft-block: 403 on covers/pages). Either header
+      // alone passes, so CDN image requests go out without a referer.
+      delete request.headers.referer;
+    } else {
+      // An explicitly set referer (e.g. the comic or reader page) wins.
+      request.headers.referer = request.headers?.referer ?? this.readerReferer ?? `${base}/`;
+    }
 
     if (isImage) {
       // The CDN throttles aggressive bursts; space image loads out.

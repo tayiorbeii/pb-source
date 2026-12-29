@@ -1,4 +1,5 @@
 import {
+  AdvancedSearchForm,
   Chapter,
   ChapterDetails,
   ChapterProviding,
@@ -25,6 +26,7 @@ import * as cheerio from "cheerio";
 import { CheerioAPI } from "cheerio";
 import { URLBuilder } from "../utils/url-builder/base";
 import { CaveInterceptor } from "./interceptors";
+import { BCSearchForm, BC_GENRES } from "./forms";
 import { Metadata } from "./model";
 import { decodeUrl } from "../utils/base64-url";
 import { sha256FirstWord } from "../utils/sha256";
@@ -86,6 +88,11 @@ export class BCExtension implements BCImplementation {
         type: DiscoverSectionType.featured,
       },
       {
+        id: "popular_now_section",
+        title: "Popular Now",
+        type: DiscoverSectionType.simpleCarousel,
+      },
+      {
         id: "catalogue_section",
         title: "Catalogue",
         type: DiscoverSectionType.simpleCarousel,
@@ -96,6 +103,8 @@ export class BCExtension implements BCImplementation {
         type: DiscoverSectionType.simpleCarousel,
       },
       { id: "genres", title: "Genres", type: DiscoverSectionType.genres },
+      { id: "folders", title: "Folders", type: DiscoverSectionType.genres },
+      { id: "events", title: "Events", type: DiscoverSectionType.genres },
     ];
   }
 
@@ -105,15 +114,27 @@ export class BCExtension implements BCImplementation {
     switch (section.id) {
       case "popular_section":
         return this.getPopularSectionItems(section);
+      case "popular_now_section":
+        return this.getPopularNowSectionItems(section);
       case "catalogue_section":
         return this.getCatalogueSectionItems(section);
       case "new_comic_section":
         return this.getNewComicsSectionItems(section);
       case "genres":
         return this.getGenreSectionItems(section);
+      case "folders":
+        return this.getFoldersSectionItems(section);
+      case "events":
+        return this.getEventsSectionItems(section);
       default:
         return { items: [] };
     }
+  }
+
+  async getAdvancedSearchForm(
+    query: SearchQuery<Metadata>,
+  ): Promise<AdvancedSearchForm> {
+    return new BCSearchForm(query.metadata);
   }
 
   async getSearchResults(
@@ -121,6 +142,21 @@ export class BCExtension implements BCImplementation {
     metadata: Metadata | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
     const page = metadata?.page ?? 1;
+
+    // Genre filter from the browse filter sheet: list the genre page.
+    if (metadata?.genre) {
+      const url = new URLBuilder(baseUrl)
+        .addPath("genres")
+        .addPath(metadata.genre);
+      if (page > 1) {
+        url.addPath("page").addPath(page.toString());
+      }
+      const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
+      return {
+        items: this.parseReadedList($),
+        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+      };
+    }
 
     // Example URL: <base>/search/invincible
     // With PAGE: <base>/search/invincible/page/2/
@@ -608,86 +644,126 @@ export class BCExtension implements BCImplementation {
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
     const metadata = { page: 1, collectedIds: [] };
-    // Path segment kept URL-encoded exactly as the site expects it.
-    const genres: { path: string; value: string }[] = [
-      { path: "Action", value: "Action" },
-      { path: "Adventure", value: "Adventure" },
-      { path: "Anthology", value: "Anthology" },
-      { path: "Anthropomorphic", value: "Anthropomorphic" },
-      { path: "Biography", value: "Biography" },
-      { path: "Children", value: "Children" },
-      { path: "Comedy", value: "Comedy" },
-      { path: "Crime", value: "Crime" },
-      { path: "Drama", value: "Drama" },
-      { path: "Family", value: "Family" },
-      { path: "Fantasy", value: "Fantasy" },
-      { path: "Fighting", value: "Fighting" },
-      { path: "Graphic%20Novels", value: "Graphic Novels" },
-      { path: "Historical", value: "Historical" },
-      { path: "Horror", value: "Horror" },
-      { path: "Leading%20Ladies", value: "Leading Ladies" },
-      { path: "LGBTQ", value: "LGBTQ" },
-      { path: "Literature", value: "Literature" },
-      { path: "Manga", value: "Manga" },
-      { path: "Martial%20Arts", value: "Martial Arts" },
-      { path: "Mature", value: "Mature" },
-      { path: "Military", value: "Military" },
-      { path: "Mini-Series", value: "Mini-Series" },
-      { path: "Movies%20%26amp%3B%20TV", value: "Movies & TV" },
-      { path: "Music", value: "Music" },
-      { path: "Mystery", value: "Mystery" },
-      { path: "Mythology", value: "Mythology" },
-      { path: "Personal", value: "Personal" },
-      { path: "Political", value: "Political" },
-      { path: "Post-Apocalyptic", value: "Post-Apocalyptic" },
-      { path: "Psychological", value: "Psychological" },
-      { path: "Pulp", value: "Pulp" },
-      { path: "Religious", value: "Religious" },
-      { path: "Robots", value: "Robots" },
-      { path: "Romance", value: "Romance" },
-      { path: "School%20Life", value: "School Life" },
-      { path: "Sci-Fi", value: "Sci-Fi" },
-      { path: "Slice%20of%20Life", value: "Slice of Life" },
-      { path: "Sport", value: "Sport" },
-      { path: "Spy", value: "Spy" },
-      { path: "Superhero", value: "Superhero" },
-      { path: "Supernatural", value: "Supernatural" },
-      { path: "Suspense", value: "Suspense" },
-      { path: "Thriller", value: "Thriller" },
-      { path: "Vampires", value: "Vampires" },
-      { path: "Video%20Games", value: "Video Games" },
-      { path: "War", value: "War" },
-      { path: "Western", value: "Western" },
-      { path: "Zombies", value: "Zombies" },
-    ];
+    const genres = BC_GENRES;
 
     return {
       items: genres.map((genre) => ({
         type: "genresCarouselItem" as const,
+        // The app reads `filters` at runtime even though this alpha's
+        // SearchQuery typing no longer declares it.
         searchQuery: {
           title: "",
           filters: [
             { id: "genres", value: { [`${baseUrl}/genres/${genre.path}`]: "included" } },
           ],
-        },
+        } as unknown as SearchQuery<Metadata>,
         name: genre.value,
         metadata: metadata ? { page: metadata.page } : undefined,
       })),
     };
   }
+  async getPopularNowSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const $ = await this.fetchCheerio({
+      url: new URLBuilder(baseUrl).addPath("watched").addPath("").build(),
+      method: "GET",
+    });
+    return { items: parsePosterItems($) };
+  }
+
+  /** Folders hub: community-curated collections, each a listings page. */
+  async getFoldersSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const $ = await this.fetchCheerio({
+      url: new URLBuilder(baseUrl).addPath("folder").addPath("").build(),
+      method: "GET",
+    });
+
+    const items: DiscoverSectionItem[] = [];
+    $("a.folder-tile__link").each((_, element) => {
+      const tile = $(element);
+      const href = tile.attr("href");
+      if (!href) return;
+      const name = tile.find(".folder-tile__title").text().trim();
+      const meta = tile.find(".folder-tile__meta").text().trim();
+      if (!name) return;
+      items.push({
+        type: "genresCarouselItem" as const,
+        searchQuery: {
+          title: "",
+          filters: [{ id: "folders", value: { [absoluteUrl(href)]: "included" } }],
+        } as unknown as SearchQuery<Metadata>,
+        name,
+        metadata: undefined,
+      });
+    });
+
+    return { items };
+  }
+
+  /** Events hub: crossover reading events, each an event guide page. */
+  async getEventsSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const $ = await this.fetchCheerio({
+      url: new URLBuilder(baseUrl).addPath("event").addPath("").build(),
+      method: "GET",
+    });
+
+    const items: DiscoverSectionItem[] = [];
+    $("a.event-catalog__card").each((_, element) => {
+      const card = $(element);
+      const href = card.attr("href");
+      if (!href) return;
+      const name = card.find(".event-catalog__card-title").text().trim() ||
+        card.find("img.event-catalog__card-poster").attr("alt")?.trim() || "";
+      if (!name) return;
+      items.push({
+        type: "genresCarouselItem" as const,
+        searchQuery: {
+          title: "",
+          filters: [{ id: "events", value: { [absoluteUrl(href)]: "included" } }],
+        } as unknown as SearchQuery<Metadata>,
+        name,
+        metadata: undefined,
+      });
+    });
+
+    return { items };
+  }
+
+  /**
+   * Backing for the Genres / Folders / Events carousels: each item carries
+   * the listing URL (genre page, folder page, or event guide) which is
+   * fetched and parsed into comic results here.
+   */
   async getGenreSearchQuery(
     genreId: string,
     metadata: { page?: number; collectedIds?: string[] } | undefined,
   ): Promise<PagedResults<SearchResultItem>> {
     const page = metadata?.page ?? 1;
 
-    const request = {
-      url: genreId,
-      method: "GET",
-    };
+    const url = new URLBuilder(genreId);
+    if (page > 1) {
+      url.addPath("page").addPath(page.toString());
+    }
 
-    const $ = await this.fetchCheerio(request);
+    const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
 
+    if (genreId.includes("/folder/")) {
+      return {
+        items: parseFolderPosters($),
+        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+      };
+    }
+    if (genreId.includes("/event/")) {
+      return {
+        items: parseEventComicLinks($),
+        metadata: hasNextPage($) ? { page: page + 1 } : undefined,
+      };
+    }
     return {
       items: this.parseReadedList($),
       metadata: hasNextPage($) ? { page: page + 1 } : undefined,
@@ -767,6 +843,63 @@ function randomHex(length: number): string {
       .padStart(2, "0");
   }
   return hex.slice(0, length);
+}
+
+/** Poster-grid cards (homepage popular block, /watched/ listings). */
+function parsePosterItems($: CheerioAPI): DiscoverSectionItem[] {
+  const items: DiscoverSectionItem[] = [];
+  $("a.poster.grid-item, div.poster.grid-item").each((_, element) => {
+    const unit = $(element);
+    const title = unit.find(".poster__title").text().trim();
+    const imgEl = unit.find(".poster__img img");
+    const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
+    const mangaId = parseMangaId(unit.attr("href") || unit.find("a[href]").first().attr("href"));
+    const rating = unit.find(".poster__label--rate").text().trim();
+    if (!title || !mangaId) return;
+    items.push({
+      mangaId,
+      imageUrl: image,
+      title,
+      supertitle: rating ? `Rating: ${rating}` : undefined,
+      type: "featuredCarouselItem",
+    });
+  });
+  return items;
+}
+
+/** Comic cards on a folder page. */
+function parseFolderPosters($: CheerioAPI): SearchResultItem[] {
+  const items: SearchResultItem[] = [];
+  const seen = new Set<string>();
+  $("div.poster.folder-item").each((_, element) => {
+    const unit = $(element);
+    const link = unit.find("a[href]").first();
+    const mangaId = parseMangaId(link.attr("href"));
+    const title = unit.find(".poster__title").text().trim();
+    const image = absoluteUrl(unit.find(".poster__img img").attr("src"));
+    if (!mangaId || !title || seen.has(mangaId)) return;
+    seen.add(mangaId);
+    items.push({ mangaId, title, imageUrl: image });
+  });
+  return items;
+}
+
+/** Series links on an event guide page, in reading order. */
+function parseEventComicLinks($: CheerioAPI): SearchResultItem[] {
+  const items: SearchResultItem[] = [];
+  const seen = new Set<string>();
+  $("a[href*='.html']").each((_, element) => {
+    const link = $(element);
+    const mangaId = parseMangaId(link.attr("href"));
+    if (!mangaId || seen.has(mangaId)) return;
+    const rawTitle = link.text().trim();
+    // "All issues of X" links point at the series page; keep the series name.
+    const title = rawTitle.replace(/^[^A-Za-z0-9]*/, "").replace(/^All issues of\s*/i, "").trim();
+    if (!title || title.length < 2) return;
+    seen.add(mangaId);
+    items.push({ mangaId, title, imageUrl: "" });
+  });
+  return items;
 }
 
 function parseMangaId(href: string | undefined): string | undefined {
