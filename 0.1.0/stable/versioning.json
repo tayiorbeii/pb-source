@@ -1,5 +1,5 @@
 {
-  "buildTime": "2026-12-29T13:30:53.434Z",
+  "buildTime": "2026-12-29T13:45:59.358Z",
   "builtWith": {
     "toolchain": "1.0.0-alpha.91",
     "types": "1.0.0-alpha.91"
@@ -12,7 +12,7 @@
     {
       "name": "BC",
       "description": "Paperback source (BC).",
-      "version": "1.17",
+      "version": "1.18",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "SAFE",
