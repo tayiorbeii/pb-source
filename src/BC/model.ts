@@ -9,4 +9,6 @@ export interface Metadata extends JSONObject {
   folderUrl?: string;
   /** Absolute comicbookreadingorders.com page when opening a reading order. */
   readingOrderUrl?: string;
+  /** Display title of the reading order (from the CBO index). */
+  readingOrderTitle?: string;
 }

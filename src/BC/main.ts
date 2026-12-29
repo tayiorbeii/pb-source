@@ -183,7 +183,9 @@ export class BCExtension implements BCImplementation {
       const config = {
         id: collectionIdFor(orderUrl),
         url: orderUrl,
-        title: (await getReadingOrderConfigs()).find((c) => c.url === orderUrl)?.title ?? "Reading order",
+        title: query.metadata.readingOrderTitle
+          ? String(query.metadata.readingOrderTitle)
+          : "Reading order",
       };
       const PAGE_SIZE = 40;
 
@@ -627,13 +629,51 @@ export class BCExtension implements BCImplementation {
     };
   }
 
-  /** Reading orders imported from comicbookreadingorders.com. */
+  /**
+   * Reading orders discovered from comicbookreadingorders.com's index, so
+   * the section has a full catalog (and a working expand arrow).
+   */
   async getReadingOrdersSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const configs = await getReadingOrderConfigs();
+    // The homepage lists recent orders; full catalogs sit on the category
+    // indexes. Fetch all, merge, dedupe.
+    const pages = [
+      "https://comicbookreadingorders.com/",
+      "https://comicbookreadingorders.com/marvel/",
+      "https://comicbookreadingorders.com/dc/",
+      "https://comicbookreadingorders.com/other/",
+    ];
+    let orders: { url: string; title: string }[] = [];
+    const seenUrls = new Set<string>();
+    for (const page of pages) {
+      try {
+        const [response, data] = await Application.scheduleRequest({
+          url: page,
+          method: "GET",
+        });
+        if (response.status !== 200) continue;
+        for (const order of parseCboIndex(Application.arrayBufferToUTF8String(data))) {
+          if (seenUrls.has(order.url)) continue;
+          seenUrls.add(order.url);
+          orders.push(order);
+        }
+      } catch {
+        // One failing page does not sink the section.
+      }
+    }
+    for (const config of await getReadingOrderConfigs()) {
+      if (!seenUrls.has(config.url)) {
+        seenUrls.add(config.url);
+        orders.push({ url: config.url, title: config.title });
+      }
+    }
+    if (orders.length === 0) {
+      orders = [{ url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/", title: "Star Wars (Marvel)" }];
+    }
+
     return {
-      items: configs.map((config) => ({
+      items: orders.map((order) => ({
         type: "genresCarouselItem" as const,
         searchQuery: {
           title: "",
@@ -642,10 +682,11 @@ export class BCExtension implements BCImplementation {
             collectedIds: [] as string[],
             genre: "",
             folderUrl: "",
-            readingOrderUrl: config.url,
+            readingOrderUrl: order.url,
+            readingOrderTitle: order.title,
           },
         },
-        name: config.title,
+        name: order.title,
         metadata: { page: 1 },
       })),
     };
@@ -1007,6 +1048,28 @@ function parseFolderPosters($: CheerioAPI): SearchResultItem[] {
   return items;
 }
 
+
+/** Reading-order links on comicbookreadingorders.com's index. */
+export function parseCboIndex(html: string): { url: string; title: string }[] {
+  const $ = cheerio.load(html);
+  const out: { url: string; title: string }[] = [];
+  const seen = new Set<string>();
+  $("a[href*='reading-order']").each((_, element) => {
+    const href = $(element).attr("href");
+    if (!href) return;
+    const url = href.startsWith("http")
+      ? href
+      : `https://comicbookreadingorders.com/${href.replace(/^\/+/, "")}`;
+    if (!url.includes("reading-order") || seen.has(url)) return;
+    seen.add(url);
+    const raw = $(element).text().trim() ||
+      url.split("/").filter(Boolean).pop()?.replace(/-reading-order\/?$/i, "").replace(/-/g, " ") || "";
+    const title = raw.replace(/\s+reading order\s*$/i, "").trim() || raw;
+    if (!title) return;
+    out.push({ url, title });
+  });
+  return out.sort((a, b) => a.title.localeCompare(b.title));
+}
 
 function parseMangaId(href: string | undefined): string | undefined {
   if (!href) return undefined;
