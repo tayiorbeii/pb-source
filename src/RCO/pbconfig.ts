@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
   name: "RCO",
   description: "Paperback source (RCO).",
-  version: "1.4",
+  version: "1.5",
   icon: "icon.png",
   language: "en",
   contentRating: ContentRating.EVERYONE,

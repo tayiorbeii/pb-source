@@ -54,6 +54,9 @@ export class RCOExtension implements RCOImplementation {
     this.requestManager.registerInterceptor();
     this.cookieStorageInterceptor.registerInterceptor();
     await this.syncWebViewUserAgent();
+    // Drop any cached discover items from earlier releases so the app
+    // actually re-requests sections from this version.
+    Application.invalidateDiscoverSections();
   }
 
   /**
