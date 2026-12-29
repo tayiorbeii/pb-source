@@ -39,6 +39,8 @@ interface MatchCache {
   matches: Record<string, string>;
   /** BC titles for matched ids, used to build collection entries. */
   titles: Record<string, string>;
+  /** Cover URLs captured from the search results. */
+  covers: Record<string, string>;
   matchedAt: number;
   /** How many series groups have been searched (import resumes from here). */
   searchedUpTo?: number;
@@ -163,7 +165,7 @@ async function fetchPage(url: string): Promise<CheerioAPI> {
 }
 
 /** Search BC for a series and pick the best-matching result. */
-async function matchSeriesOnBC(series: string, year: number | undefined): Promise<{ mangaId: string; title: string } | undefined> {
+async function matchSeriesOnBC(series: string, year: number | undefined): Promise<{ mangaId: string; title: string; cover: string } | undefined> {
   const normalized = normalizeTitle(series);
   if (!normalized) return undefined;
 
@@ -186,8 +188,8 @@ async function matchSeriesOnBC(series: string, year: number | undefined): Promis
   return undefined;
 }
 
-function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): { mangaId: string; title: string } | undefined {
-  let best: { mangaId: string; title: string; score: number } | undefined;
+function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): { mangaId: string; title: string; cover: string } | undefined {
+  let best: { mangaId: string; title: string; cover: string; score: number } | undefined;
 
   $(".readed").each((_, element) => {
     const unit = $(element);
@@ -216,15 +218,31 @@ function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): 
     }
 
     const mangaId = parseMangaIdFromHref(mangaIdRaw);
+    const rowCover = absoluteCover(unit.find(".readed__img img").attr("data-src") || unit.find(".readed__img img").attr("src"));
     if (mangaId && (!best || score > best.score)) {
-      best = { mangaId, title, score };
+      best = { mangaId, title, cover: rowCover, score };
     }
   });
 
   if (best && best.score >= 0.5) {
-    return { mangaId: best.mangaId, title: best.title };
+    const matched = best;
+    const coverRow = $(".readed").toArray()
+      .map((el) => $(el))
+      .find((unit) => parseMangaIdFromHref(unit.find(".readed__title a").attr("href") ?? "") === matched.mangaId);
+    const cover = coverRow
+      ? absoluteCover(coverRow.find(".readed__img img").attr("data-src") || coverRow.find(".readed__img img").attr("src"))
+      : matched.cover;
+    return { mangaId: matched.mangaId, title: matched.title, cover };
   }
   return undefined;
+}
+
+function absoluteCover(raw: string | undefined): string {
+  const url = (raw ?? "").trim();
+  if (!url) return "";
+  if (url.startsWith("http")) return url;
+  if (url.startsWith("//")) return `https:${url}`;
+  return `https://batcave.biz/${url.replace(/^\/+/, "")}`;
 }
 
 function parseMangaIdFromHref(href: string): string | undefined {
@@ -256,7 +274,7 @@ export async function getOrderedSeries(
     const parsed = parseReadingOrder(Application.arrayBufferToUTF8String(data));
 
     Application.setState(parsed.title, `cbo_title_${config.id}`);
-    cache = { matches: {}, titles: {}, matchedAt: Date.now() };
+    cache = { matches: {}, covers: {}, titles: {}, matchedAt: Date.now() };
 
     const groups = parsed.seriesGroups.map((g) => ({
       key: seriesKey(g.series, g.year),
@@ -274,6 +292,7 @@ export async function getOrderedSeries(
       if (match) {
         cache.matches[group.key] = match.mangaId;
         cache.titles[group.key] = match.title;
+        cache.covers[group.key] = match.cover;
       } else {
         cache.matches[group.key] = "";
       }
@@ -302,7 +321,7 @@ export async function getOrderedSeries(
       mangaInfo: {
         primaryTitle: cache.titles[group.key] ?? group.series,
         secondaryTitles: [],
-        thumbnailUrl: "",
+        thumbnailUrl: cache.covers[group.key] ?? "",
         synopsis: "",
         contentRating: ContentRating.EVERYONE,
       } as SourceManga["mangaInfo"],
@@ -351,4 +370,21 @@ export function commitReadingOrderChanges(
     const existing = (Application.getState(key) as SourceManga[] | undefined) ?? [];
     Application.setState([...existing, ...additions], key);
   }
+}
+
+/** How far the import has progressed for a reading order. */
+export function getImportProgress(config: ReadingOrderConfig): {
+  searched: number;
+  total: number;
+  complete: boolean;
+} {
+  const groups = Application.getState(`cbo_groups_${config.id}`) as
+    | { key: string; series: string }[]
+    | undefined;
+  const cache = Application.getState(CACHE_STATE_PREFIX + config.id) as
+    | { searchedUpTo?: number }
+    | undefined;
+  const total = groups?.length ?? 0;
+  const searched = cache?.searchedUpTo ?? 0;
+  return { searched, total, complete: total > 0 && searched >= total };
 }

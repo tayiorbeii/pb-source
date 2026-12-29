@@ -36,6 +36,7 @@ import { BCSettingsForm } from "./settings";
 import {
   collectionIdFor,
   commitReadingOrderChanges,
+  getImportProgress,
   getOrderedSeries,
   getReadingOrderConfigs,
   clearMatchCache,
@@ -174,7 +175,9 @@ export class BCExtension implements BCImplementation {
       readingOrderUrl: query.metadata?.readingOrderUrl ?? "",
     });
 
-    // Reading-order chip: the ordered matched series for that order.
+    // Reading-order chip: paged, ordered series list. Each page view also
+    // advances the import by its search budget, so scrolling to the end
+    // completes the match for all series in the order.
     if (query.metadata?.readingOrderUrl) {
       const orderUrl = String(query.metadata.readingOrderUrl);
       const config = {
@@ -182,13 +185,21 @@ export class BCExtension implements BCImplementation {
         url: orderUrl,
         title: (await getReadingOrderConfigs()).find((c) => c.url === orderUrl)?.title ?? "Reading order",
       };
+      const PAGE_SIZE = 40;
+
       const series = await getOrderedSeries(config, (request) => this.fetchCheerio(request));
+      const progress = getImportProgress(config);
+      const start = (page - 1) * PAGE_SIZE;
+      const slice = series.slice(start, start + PAGE_SIZE);
+      const hasMore = !progress.complete || start + PAGE_SIZE < series.length;
+
       return {
-        items: series.map((manga) => ({
+        items: slice.map((manga) => ({
           mangaId: manga.mangaId,
           title: manga.mangaInfo.primaryTitle,
           imageUrl: manga.mangaInfo.thumbnailUrl,
         })),
+        ...(hasMore ? { metadata: nextPageMetadata() } : {}),
       };
     }
 
