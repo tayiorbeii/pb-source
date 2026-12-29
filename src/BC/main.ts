@@ -5,6 +5,10 @@ import {
   ChapterProviding,
   Cookie,
   CloudflareBypassRequestProviding,
+  ManagedCollection,
+  ManagedCollectionChangeset,
+  ManagedCollectionProviding,
+  SettingsFormProviding,
   CookieStorageInterceptor,
   CloudflareError,
   ContentRating,
@@ -21,12 +25,22 @@ import {
   SearchResultsProviding,
   SourceManga,
   TagSection,
+  Form,
 } from "@paperback/types";
 import * as cheerio from "cheerio";
 import { CheerioAPI } from "cheerio";
 import { URLBuilder } from "../utils/url-builder/base";
 import { CaveInterceptor } from "./interceptors";
 import { BCSearchForm, BC_GENRES } from "./forms";
+import { BCSettingsForm } from "./settings";
+import {
+  commitReadingOrderChanges,
+  getOrderedSeries,
+  getReadingOrderConfigs,
+  clearMatchCache,
+  setReadingOrderUrls,
+  getReadingOrderUrls,
+} from "./reading-orders";
 import { Metadata } from "./model";
 import { decodeUrl } from "../utils/base64-url";
 import { sha256FirstWord } from "../utils/sha256";
@@ -37,6 +51,8 @@ const ENCODED_BASE_URL = "aHR0cHM6Ly9iYXRjYXZlLmJpeg==";
 const baseUrl = decodeUrl(ENCODED_BASE_URL);
 
 type BCImplementation = Extension &
+  ManagedCollectionProviding &
+  SettingsFormProviding &
   SearchResultsProviding &
   MangaProviding &
   ChapterProviding &
@@ -772,6 +788,32 @@ export class BCExtension implements BCImplementation {
 
   getMangaShareUrl(mangaId: string): string {
     return mangaUrl(mangaId);
+  }
+
+  async getManagedLibraryCollections(): Promise<ManagedCollection[]> {
+    return getReadingOrderConfigs();
+  }
+
+  async getSourceMangaInManagedCollection(
+    managedCollection: ManagedCollection,
+  ): Promise<SourceManga[]> {
+    const config = (await getReadingOrderConfigs()).find((c) => c.id === managedCollection.id);
+    if (!config) return [];
+    return getOrderedSeries(config, (request) => this.fetchCheerio(request));
+  }
+
+  async commitManagedCollectionChanges(
+    changeset: ManagedCollectionChangeset,
+  ): Promise<void> {
+    commitReadingOrderChanges(
+      changeset.collection.id,
+      changeset.additions,
+      changeset.deletions,
+    );
+  }
+
+  async getSettingsForm(): Promise<Form> {
+    return new BCSettingsForm();
   }
 
   async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
