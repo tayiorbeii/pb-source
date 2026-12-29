@@ -7,6 +7,6 @@ export interface Metadata extends JSONObject {
   genre?: string;
   /** Absolute folder listings URL when browsing a folder. */
   folderUrl?: string;
-  /** Absolute event guide URL when browsing an event. */
-  eventUrl?: string;
+  /** Absolute comicbookreadingorders.com page when opening a reading order. */
+  readingOrderUrl?: string;
 }

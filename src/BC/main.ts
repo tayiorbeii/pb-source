@@ -34,6 +34,7 @@ import { CaveInterceptor } from "./interceptors";
 import { BCSearchForm, BC_GENRES } from "./forms";
 import { BCSettingsForm } from "./settings";
 import {
+  collectionIdFor,
   commitReadingOrderChanges,
   getOrderedSeries,
   getReadingOrderConfigs,
@@ -123,7 +124,7 @@ export class BCExtension implements BCImplementation {
       },
       { id: "genres", title: "Genres", type: DiscoverSectionType.genres },
       { id: "folders", title: "Folders", type: DiscoverSectionType.genres },
-      { id: "events", title: "Events", type: DiscoverSectionType.genres },
+      { id: "reading_orders", title: "Reading Orders", type: DiscoverSectionType.genres },
     ];
   }
 
@@ -143,8 +144,8 @@ export class BCExtension implements BCImplementation {
         return this.getGenreSectionItems(section);
       case "folders":
         return this.getFoldersSectionItems(section);
-      case "events":
-        return this.getEventsSectionItems(section);
+      case "reading_orders":
+        return this.getReadingOrdersSectionItems(section);
       default:
         return { items: [] };
     }
@@ -170,8 +171,26 @@ export class BCExtension implements BCImplementation {
       collectedIds: [],
       genre: query.metadata?.genre ?? "",
       folderUrl: query.metadata?.folderUrl ?? "",
-      eventUrl: query.metadata?.eventUrl ?? "",
+      readingOrderUrl: query.metadata?.readingOrderUrl ?? "",
     });
+
+    // Reading-order chip: the ordered matched series for that order.
+    if (query.metadata?.readingOrderUrl) {
+      const orderUrl = String(query.metadata.readingOrderUrl);
+      const config = {
+        id: collectionIdFor(orderUrl),
+        url: orderUrl,
+        title: (await getReadingOrderConfigs()).find((c) => c.url === orderUrl)?.title ?? "Reading order",
+      };
+      const series = await getOrderedSeries(config, (request) => this.fetchCheerio(request));
+      return {
+        items: series.map((manga) => ({
+          mangaId: manga.mangaId,
+          title: manga.mangaInfo.primaryTitle,
+          imageUrl: manga.mangaInfo.thumbnailUrl,
+        })),
+      };
+    }
 
     if (query.metadata?.folderUrl) {
       const url = new URLBuilder(query.metadata.folderUrl);
@@ -180,21 +199,6 @@ export class BCExtension implements BCImplementation {
       }
       const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
       const items = parseFolderPosters($);
-      return {
-        items,
-        ...($("a.pagination__pages, .pagination__pages a").length > 0 || hasNextPage($)
-          ? { metadata: nextPageMetadata() }
-          : {}),
-      };
-    }
-
-    if (query.metadata?.eventUrl) {
-      const url = new URLBuilder(query.metadata.eventUrl);
-      if (page > 1) {
-        url.addPath("page").addPath(page.toString());
-      }
-      const $ = await this.fetchCheerio({ url: url.build(), method: "GET" });
-      const items = parseEventComicLinks($);
       return {
         items,
         ...($("a.pagination__pages, .pagination__pages a").length > 0 || hasNextPage($)
@@ -612,6 +616,30 @@ export class BCExtension implements BCImplementation {
     };
   }
 
+  /** Reading orders imported from comicbookreadingorders.com. */
+  async getReadingOrdersSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    const configs = await getReadingOrderConfigs();
+    return {
+      items: configs.map((config) => ({
+        type: "genresCarouselItem" as const,
+        searchQuery: {
+          title: "",
+          metadata: {
+            page: 1,
+            collectedIds: [] as string[],
+            genre: "",
+            folderUrl: "",
+            readingOrderUrl: config.url,
+          },
+        },
+        name: config.title,
+        metadata: { page: 1 },
+      })),
+    };
+  }
+
   async getPopularSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
@@ -776,42 +804,6 @@ export class BCExtension implements BCImplementation {
     return { items };
   }
 
-  /** Events hub: crossover reading events, each an event guide page. */
-  async getEventsSectionItems(
-    _section: DiscoverSection,
-  ): Promise<PagedResults<DiscoverSectionItem>> {
-    const $ = await this.fetchCheerio({
-      url: new URLBuilder(baseUrl).addPath("event").addPath("").build(),
-      method: "GET",
-    });
-
-    const items: DiscoverSectionItem[] = [];
-    $("a.event-catalog__card").each((_, element) => {
-      const card = $(element);
-      const href = card.attr("href");
-      if (!href) return;
-      const name = card.find(".event-catalog__card-title").text().trim() ||
-        card.find("img.event-catalog__card-poster").attr("alt")?.trim() || "";
-      if (!name) return;
-      items.push({
-        type: "genresCarouselItem" as const,
-        searchQuery: {
-          title: "",
-          metadata: {
-            page: 1,
-            collectedIds: [] as string[],
-            genre: "",
-            folderUrl: "",
-            eventUrl: absoluteUrl(href),
-          },
-        },
-        name,
-        metadata: { page: 1 },
-      });
-    });
-
-    return { items };
-  }
 
 
   getMangaShareUrl(mangaId: string): string {
@@ -1004,23 +996,6 @@ function parseFolderPosters($: CheerioAPI): SearchResultItem[] {
   return items;
 }
 
-/** Series links on an event guide page, in reading order. */
-function parseEventComicLinks($: CheerioAPI): SearchResultItem[] {
-  const items: SearchResultItem[] = [];
-  const seen = new Set<string>();
-  $("a[href*='.html']").each((_, element) => {
-    const link = $(element);
-    const mangaId = parseMangaId(link.attr("href"));
-    if (!mangaId || seen.has(mangaId)) return;
-    const rawTitle = link.text().trim();
-    // "All issues of X" links point at the series page; keep the series name.
-    const title = rawTitle.replace(/^[^A-Za-z0-9]*/, "").replace(/^All issues of\s*/i, "").trim();
-    if (!title || title.length < 2) return;
-    seen.add(mangaId);
-    items.push({ mangaId, title, imageUrl: "" });
-  });
-  return items;
-}
 
 function parseMangaId(href: string | undefined): string | undefined {
   if (!href) return undefined;
