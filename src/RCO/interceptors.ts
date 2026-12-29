@@ -4,10 +4,19 @@ import { decodeUrl } from "../utils/base64-url";
 const ENCODED_BASE_URL = "aHR0cHM6Ly9yZWFkY29taWNzb25saW5lLnJ1";
 const ENCODED_CDN_URL = "aHR0cHM6Ly9jZG4ucmVhZGNvbWljc29ubGluZS5ydQ==";
 
+const HTML_ACCEPT =
+  "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
+const IMAGE_ACCEPT =
+  "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+
+const IMAGE_MIN_INTERVAL_MS = 150;
+
 export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
   private userAgentOverride?: string;
 
-  private readonly IMAGE_MIN_INTERVAL_MS = 70;
+  /** Page whose images are expected next (comic or reader page). */
+  private readerReferer?: string;
+
   private reserveChain: Promise<number> = Promise.resolve(0);
   private nextImageAt = 0;
 
@@ -15,21 +24,33 @@ export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
     this.userAgentOverride = userAgent;
   }
 
+  setReaderReferer(url: string): void {
+    this.readerReferer = url;
+  }
+
   override async interceptRequest(request: Request): Promise<Request> {
-    const referer = `${decodeUrl(ENCODED_BASE_URL)}/`;
+    const base = decodeUrl(ENCODED_BASE_URL);
+    const cdn = decodeUrl(ENCODED_CDN_URL);
+    const isImage = isImageRequest(request.url);
+    const onCdn = request.url.startsWith(cdn);
 
     request.headers = {
       ...request.headers,
-      referer: referer,
-      "user-agent":
-        this.userAgentOverride ?? (await Application.getDefaultUserAgent()),
-      accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-      "accept-language": "en-US,en;q=0.5",
+      // An explicitly set referer (e.g. the comic or reader page) wins.
+      referer: request.headers?.referer ?? this.readerReferer ?? `${base}/`,
+      "user-agent": this.userAgentOverride ?? (await Application.getDefaultUserAgent()),
+      accept: isImage ? IMAGE_ACCEPT : HTML_ACCEPT,
+      "accept-language": "en-US,en;q=0.9",
+      // Mirror the sec-fetch metadata a real browser would send. Page images
+      // and covers sit on the CDN subdomain (same-site), the rest is
+      // same-origin.
+      "sec-fetch-dest": isImage ? "image" : request.method.toUpperCase() === "POST" ? "empty" : "document",
+      "sec-fetch-mode": isImage ? "no-cors" : "navigate",
+      "sec-fetch-site": isImage ? (onCdn ? "same-site" : "same-origin") : "same-origin",
     };
 
-    if (isImageRequest(request.url)) {
-      // The image hosts throttle aggressive bursts; space image loads out.
+    if (isImage) {
+      // The CDN throttles aggressive bursts; space image loads out.
       const wait = await this.reserveImageSlot();
       if (wait > 0) {
         await Application.sleep(wait / 1000);
@@ -63,7 +84,7 @@ export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
       const now = Date.now();
       const wait = Math.max(0, this.nextImageAt - now);
       this.nextImageAt =
-        Math.max(now, this.nextImageAt) + this.IMAGE_MIN_INTERVAL_MS;
+        Math.max(now, this.nextImageAt) + IMAGE_MIN_INTERVAL_MS;
       return wait;
     });
     return this.reserveChain;
@@ -71,9 +92,5 @@ export class ReadComicsOnlineInterceptor extends PaperbackInterceptor {
 }
 
 function isImageRequest(url: string): boolean {
-  const baseUrl = decodeUrl(ENCODED_BASE_URL);
-  const cdnUrl = decodeUrl(ENCODED_CDN_URL);
-  return (
-    url.startsWith(baseUrl) || url.startsWith(cdnUrl)
-  ) && /\.(?:jpe?g|png|webp|gif)(?:[?#]|$)/i.test(url);
+  return /\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(url);
 }

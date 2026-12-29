@@ -342,9 +342,15 @@ export class BCExtension implements BCImplementation {
       // The reader page at /reader/<news_id>/<chapter_id> carries the
       // window.__DATA__ payload with the page list and, for multi-page
       // chapters, the proof-of-work seed needed to unlock the images.
+      const readerUrl = `${baseUrl}/reader/${newsId}/${chapter.chapterId}`;
+      // Images of this chapter are served relative to the reader session:
+      // subsequent image requests must carry the reader page as referer.
+      this.requestManager.setReaderReferer(readerUrl);
       const request = {
-        url: `${baseUrl}/reader/${newsId}/${chapter.chapterId}`,
+        url: readerUrl,
         method: "GET",
+        // Like navigating to the reader from the comic's page.
+        referer: mangaUrl(chapter.sourceManga.mangaId),
       };
 
       const [response, data] = await Application.scheduleRequest(request);
@@ -404,7 +410,11 @@ export class BCExtension implements BCImplementation {
     const request = {
       url: `${baseUrl}/engine/ajax/controller.php?mod=api&action=reader/getChapterData`,
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        // The site's reader runs this fetch from the reader page itself.
+        referer: `${baseUrl}/reader/${newsId}/${chapterId}`,
+      },
       body: JSON.stringify({
         news_id: newsId,
         chapter_id: chapterId,

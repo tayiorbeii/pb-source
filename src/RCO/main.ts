@@ -44,9 +44,7 @@ type RCOImplementation = Extension &
   CloudflareBypassRequestProviding &
   DiscoverSectionProviding;
 
-export class RCOExtension
-  implements RCOImplementation
-{
+export class RCOExtension implements RCOImplementation {
   requestManager = new ReadComicsOnlineInterceptor("main");
   cookieStorageInterceptor = new CookieStorageInterceptor({
     storage: "stateManager",
@@ -60,9 +58,9 @@ export class RCOExtension
 
   /**
    * cf_clearance cookies issued by the Cloudflare bypass are bound to the
-   * exact user agent of the web view that solved the challenge. Images are
-   * served from the same challenged domain, so every request must use that
-   * user agent or Cloudflare rejects them and nothing loads.
+   * exact user agent of the web view that solved the challenge. Image hosts
+   * gate on that user agent, so every request must use it or images come
+   * back broken.
    */
   private async syncWebViewUserAgent(): Promise<void> {
     try {
@@ -167,63 +165,34 @@ export class RCOExtension
   }
 
   /**
-   * The site's advanced search is a `#filterForm` whose values are POSTed to
-   * /advSearchFilter as `params` (a jQuery-serialized form string) together
-   * with the page number and the CSRF token embedded in the page's inline
-   * script. The response is an HTML fragment of comic cards.
+   * The advanced search is a plain GET form:
+   * /advanced-search?name=..&status_id=..&type_id=..&category=..&page=N
+   * Results are server-rendered comic cards, paginated with rel=next links.
    */
   private async getFilteredSearchResults(
     title: string,
     searchMeta: NonNullable<Metadata["searchMeta"]>,
     page: number,
   ): Promise<PagedResults<SearchResultItem>> {
-    const { body: searchPage } = await this.fetchDocument(
-      `${baseUrl}/advanced-search`,
-    );
-    const tokenMatch = /'_token':\s*'([^']+)'/.exec(searchPage);
-    if (!tokenMatch) {
-      throw new Error("Could not find CSRF token for filtered search");
-    }
-
-    const formParts: string[] = [];
-    if (searchMeta.categories) {
-      formParts.push(`categories%5B%5D=${encodeURIComponent(searchMeta.categories)}`);
-    }
-    if (searchMeta.status) {
-      formParts.push(`status%5B%5D=${encodeURIComponent(searchMeta.status)}`);
-    }
-    if (searchMeta.types) {
-      formParts.push(`types%5B%5D=${encodeURIComponent(searchMeta.types)}`);
-    }
-    formParts.push("release=");
-    formParts.push(`author=${encodeURIComponent(title)}`);
-
-    const body = [
-      `params=${formParts.join("&")}`,
-      `page=${page}`,
-      `_token=${encodeURIComponent(tokenMatch[1])}`,
-    ].join("&");
-
-    const [response, resultsHtml] = await Application.scheduleRequest({
-      url: `${baseUrl}/advSearchFilter`,
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body,
+    const params = new URLSearchParams({
+      name: title,
+      status_id: searchMeta.status,
+      type_id: searchMeta.types,
+      category: searchMeta.categories,
     });
-    this.checkCloudflare(
-      response.status,
-      Application.arrayBufferToUTF8String(resultsHtml),
-    );
+    if (page > 1) {
+      params.set("page", String(page));
+    }
 
-    const $ = cheerio.load(Application.arrayBufferToUTF8String(resultsHtml));
+    const $ = await this.fetchCheerio({
+      url: `${baseUrl}/advanced-search?${params.toString()}`,
+      method: "GET",
+    });
+
     const items = parseComicCards($);
 
-    const hasNextPage = $(".pagination a[href*='page=']").toArray().some((el) => {
-      const match = /page=(\d+)/.exec($(el).attr("href") ?? "");
-      return match ? parseInt(match[1]) > page : false;
-    });
-
-    await this.ensureImageAccess(items[0]?.imageUrl ?? "");
+    const hasNextPage = $("a[rel='next']").length > 0;
+    await this.ensureCdnAccess(items[0]?.imageUrl ?? "");
     return {
       items,
       metadata: hasNextPage ? { page: page + 1, searchMeta } : undefined,
@@ -232,7 +201,7 @@ export class RCOExtension
 
   /**
    * The site's quick-search endpoint, /search?query=, returns
-   * {"suggestions":[{"value": title, "data": slug}]}.
+   * {"suggestions":[{"value": title, "data": slug, "cover": imageUrl}]}.
    */
   private async getQuickSearchResults(title: string): Promise<SearchResultItem[]> {
     try {
@@ -240,21 +209,18 @@ export class RCOExtension
         url: `${baseUrl}/search?query=${encodeURIComponent(title)}`,
         method: "GET",
       });
-      this.checkCloudflare(
-        response.status,
-        Application.arrayBufferToUTF8String(data),
-      );
       const body = Application.arrayBufferToUTF8String(data);
+      this.checkCloudflare(response.status, body);
       if (response.status !== 200) return [];
       const parsed = JSON.parse(body) as {
-        suggestions?: { value?: string; data?: string }[];
+        suggestions?: { value?: string; data?: string; cover?: string }[];
       };
       return (parsed.suggestions ?? [])
         .filter((s) => s.value && s.data)
         .map((s) => ({
           mangaId: s.data as string,
           title: decodeEntities(s.value as string),
-          imageUrl: "",
+          imageUrl: absoluteUrl(s.cover),
         }));
     } catch (error) {
       if (error instanceof CloudflareError) throw error;
@@ -263,32 +229,16 @@ export class RCOExtension
   }
 
   async getMangaDetails(mangaId: string): Promise<SourceManga> {
-    const request = { url: `${baseUrl}/comic/${mangaId}`, method: "GET" };
+    const comicUrl = `${baseUrl}/comic/${mangaId}`;
+    this.requestManager.setReaderReferer(`${comicUrl}/`);
+    const $ = await this.fetchCheerio({ url: comicUrl, method: "GET" });
 
-    const $ = await this.fetchCheerio(request);
+    const title = $("h1").first().text().trim();
+    const image = $(".grid > div:first-child img").first().attr("src") ?? "";
+    const description = $(".bg-ink-900 p.text-sm.leading-relaxed").first().text().trim();
+    const author = $('dl a[href*="/comic-list/author/"]').first().text().trim();
 
-    const title = $("h2.listmanga-header").first().text().trim();
-    const image = absoluteUrl($(".boxed img").first().attr("src"));
-    const description = $(".manga.well p").first().text().trim();
-
-    // The info table is a definition list: dt label followed by dd value.
-    let author = "";
-    let type = "";
-    const categories: string[] = [];
-    $("dl.dl-horizontal dt").each((_, element) => {
-      const label = $(element).text().trim();
-      const value = $(element).next("dd").text().trim();
-      if (label === "Author") author = value;
-      if (label === "Type") type = value;
-      if (label === "Categories") {
-        $(element).next("dd").find("a").each((__, catEl) => {
-          const cat = $(catEl).text().trim();
-          if (cat) categories.push(cat);
-        });
-      }
-    });
-
-    const statusText = $("span.label").first().text().toLowerCase();
+    const statusText = $("span.rounded-full").first().text().toLowerCase();
     const status = statusText.includes("ongoing")
       ? "ONGOING"
       : statusText.includes("complete")
@@ -296,18 +246,29 @@ export class RCOExtension
         : "UNKNOWN";
 
     const tags: TagSection[] = [];
-    const typeTags: string[] = [];
-    if (type) typeTags.push(type);
-    if (typeTags.length > 0) {
+
+    const typeChips: string[] = [];
+    $(".rc-chip").each((_, element) => {
+      const text = $(element).text().trim();
+      if (!text.includes("👁")) {
+        typeChips.push(text);
+      }
+    });
+    if (typeChips.length > 0) {
       tags.push({
         id: "type",
         title: "Type",
-        tags: typeTags.map((t) => ({
+        tags: typeChips.map((t) => ({
           id: t.toLowerCase().replace(/[^a-z0-9]/g, ""),
           title: t,
         })),
       });
     }
+
+    const categories: string[] = [];
+    $('dl a[href*="/comic-list/category/"]').each((_, element) => {
+      categories.push($(element).text().trim());
+    });
     if (categories.length > 0) {
       tags.push({
         id: "categories",
@@ -319,7 +280,7 @@ export class RCOExtension
       });
     }
 
-    await this.ensureImageAccess(image);
+    await this.ensureCdnAccess(image);
 
     return {
       mangaId,
@@ -338,34 +299,41 @@ export class RCOExtension
   }
 
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
-    const request = {
+    const $ = await this.fetchCheerio({
       url: `${baseUrl}/comic/${sourceManga.mangaId}`,
       method: "GET",
-    };
-    const $ = await this.fetchCheerio(request);
+    });
     const chapters: Chapter[] = [];
 
-    $("ul.chapters li").each((_, element) => {
-      const unit = $(element);
-      const link = unit.find("h5.chapter-title-rtl a");
+    // Find the Chapters section by its heading, then collect the chapter
+    // rows: anchors carrying a text-brand-400 chapter label. The label text
+    // always starts with "#" which excludes the "Read First" button.
+    const chaptersSection = $("h2.rc-heading:contains('Chapters')").closest("section");
+    chaptersSection.find("a:has(span.text-brand-400)").each((_, element) => {
+      const link = $(element);
+      const chapterLabel = link.find("span.text-brand-400").text().trim();
+      if (!chapterLabel.startsWith("#")) return;
       const href = link.attr("href") ?? "";
 
       const chapterId = parseChapterId(href);
       if (!chapterId) return;
 
-      // e.g. "Batman (2016-) #162" or "Batman (2016-) #Annual 2022"
-      const fullTitle = decodeEntities(link.text().trim());
-      const numberPart = /#(.+)$/.exec(fullTitle)?.[1]?.trim() ?? chapterId;
-      const chapterTitle = `#${numberPart}`;
+      // e.g. "#162" or "#Annual 2022"
+      const chapterTitle = chapterLabel;
 
-      // e.g. "31 May. 2022"
-      const dateText = unit.find(".date-chapter-title-rtl").text().trim();
+      // e.g. "31 May 2022"
+      const dateText = link.find("span.text-xs").text().trim();
       const publishDate = parseChapterDate(dateText);
 
       let chapNum = 0;
-      const regularMatch = numberPart.match(/(\d+(?:\.\d+)?)/);
+      const regularMatch = chapterTitle.match(/#(\d+(?:\.\d+)?)/);
       if (regularMatch) {
         chapNum = parseFloat(regularMatch[1]);
+      } else {
+        const annualMatch = chapterTitle.match(/#(?:-\s*)?Annual\s+(\d+)/i);
+        if (annualMatch) {
+          chapNum = parseFloat(annualMatch[1]);
+        }
       }
 
       chapters.push({
@@ -385,21 +353,22 @@ export class RCOExtension
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-    const request = {
+    this.requestManager.setReaderReferer(
+      `${baseUrl}/comic/${chapter.sourceManga.mangaId}/${chapter.chapterId}/`,
+    );
+    const $ = await this.fetchCheerio({
       url: `${baseUrl}/comic/${chapter.sourceManga.mangaId}/${chapter.chapterId}`,
       method: "GET",
-    };
-
-    const $ = await this.fetchCheerio(request);
+    });
 
     const pages: string[] = [];
 
-    // All pages are rendered at once in #all, lazily loaded through data-src.
-    $("#all img, .imagecnt img").each((_, element) => {
-      const raw = $(element).attr("data-src") || $(element).attr("src") || "";
-      const src = absoluteUrl(raw.trim());
-      if (src && !src.startsWith("data:")) {
-        pages.push(src);
+    // All pages are rendered at once in #reader-all with plain src attributes
+    // pointing at the CDN host.
+    $("#reader-all img").each((_, element) => {
+      const src = $(element).attr("src");
+      if (src) {
+        pages.push(absoluteUrl(src.trim()));
       }
     });
 
@@ -407,7 +376,7 @@ export class RCOExtension
       throw new Error("Reader page contained no images");
     }
 
-    await this.ensureImageAccess(pages[0]);
+    await this.ensureCdnAccess(pages[0]);
 
     return {
       id: chapter.chapterId,
@@ -425,13 +394,14 @@ export class RCOExtension
     const $ = await this.fetchCheerio({ url: baseUrl, method: "GET" });
     const items: DiscoverSectionItem[] = [];
 
-    // Hot updates carousel: li.schedule-item with avatar, title and chapter.
-    $("#schedule li.schedule-item").each((_, element) => {
+    // Hot carousel: each a.hot-item is the anchor itself; image and chapter
+    // number sit inside it as direct children.
+    $("#hot-track a.hot-item").each((_, element) => {
       const unit = $(element);
-      const mangaId = parseComicId(unit.find(".schedule-name a").attr("href"));
-      const title = unit.find(".schedule-name a").text().trim();
-      const image = absoluteUrl(unit.find(".schedule-avatar img").attr("src"));
-      const latestChapter = unit.find(".schedule-add").text().trim();
+      const mangaId = parseComicId(unit.attr("href"));
+      const title = unit.find("p.truncate").text().trim();
+      const image = unit.find("img").attr("src") ?? "";
+      const latestChapter = unit.find(".text-brand-300").text().trim();
 
       if (title && mangaId && !collectedIds.includes(mangaId)) {
         collectedIds.push(mangaId);
@@ -447,7 +417,7 @@ export class RCOExtension
       }
     });
 
-    await this.ensureImageAccess(firstItemImage(items));
+    await this.ensureCdnAccess(firstItemImage(items));
     return {
       items,
       metadata: undefined,
@@ -463,14 +433,14 @@ export class RCOExtension
     const $ = await this.fetchCheerio({ url: baseUrl, method: "GET" });
     const items: DiscoverSectionItem[] = [];
 
-    // "Most Viewed" sidebar panel with small cover thumbs and view counts.
-    $(".panel-success .list-group-item").each((_, element) => {
+    // The chart sidebar is gone; the hot items carousel doubles as the
+    // featured section.
+    $("#hot-track a.hot-item").each((_, element) => {
       const unit = $(element);
-      const link = unit.find(".media-left a");
-      const mangaId = parseComicId(link.attr("href"));
-      const title = unit.find(".media-heading a").text().trim();
-      const image = absoluteUrl(unit.find(".media-left img").attr("src"));
-      const views = unit.find(".media-body").text().match(/([\d.,]+)\s*$/)?.[1] ?? "";
+      const mangaId = parseComicId(unit.attr("href"));
+      const title = unit.find("p.truncate").text().trim();
+      const image = unit.find("img").attr("src") ?? "";
+      const latestChapter = unit.find(".text-brand-300").text().trim();
 
       if (title && mangaId && !collectedIds.includes(mangaId)) {
         collectedIds.push(mangaId);
@@ -478,13 +448,13 @@ export class RCOExtension
           mangaId,
           imageUrl: image,
           title,
-          supertitle: views ? `Views: ${views}` : undefined,
+          supertitle: latestChapter || undefined,
           type: "featuredCarouselItem",
         });
       }
     });
 
-    await this.ensureImageAccess(firstItemImage(items));
+    await this.ensureCdnAccess(firstItemImage(items));
     return {
       items,
       metadata: undefined,
@@ -495,28 +465,27 @@ export class RCOExtension
     _section: DiscoverSection,
     metadata: { page?: number; collectedIds?: string[] } | undefined,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const page = metadata?.page ?? 1;
     const collectedIds = metadata?.collectedIds ?? [];
 
-    const $ = await this.fetchCheerio({
-      url: page > 1 ? `${baseUrl}/latest-release?page=${page}` : `${baseUrl}/latest-release`,
-      method: "GET",
-    });
+    const $ = await this.fetchCheerio({ url: baseUrl, method: "GET" });
     const items: DiscoverSectionItem[] = [];
 
-    // Latest updates list: rows without cover images.
-    $(".manga-item").each((_, element) => {
+    $(".release-card").each((_, element) => {
       const unit = $(element);
-      const mangaId = parseComicId(unit.find("h3.manga-heading a").attr("href"));
-      const title = unit.find("h3.manga-heading a").text().trim();
-      const latestChapter = unit.find(".manga-chapter a").text().trim();
+      const coverLink = unit.find("a.shrink-0");
+      const mangaId = parseComicId(coverLink.attr("href"));
+
+      const title = unit.find("a.line-clamp-2").text().trim();
+      const image = coverLink.find("img").attr("src") ?? "";
+      // The read button shows the latest chapter number (e.g. "#42").
+      const latestChapter = unit.find("a.inline-flex").first().text().trim();
 
       if (title && mangaId && !collectedIds.includes(mangaId)) {
         collectedIds.push(mangaId);
         items.push(
           createDiscoverSectionItem({
             id: mangaId,
-            image: "",
+            image,
             title,
             subtitle: latestChapter,
             type: "simpleCarouselItem",
@@ -525,14 +494,12 @@ export class RCOExtension
       }
     });
 
-    const hasNextPage = $(".pagination a[href*='page=']").toArray().some((el) => {
-      const match = /page=(\d+)/.exec($(el).attr("href") ?? "");
-      return match ? parseInt(match[1]) > page : false;
-    });
+    const hasNextPage = $("a[rel='next']").length > 0;
 
+    await this.ensureCdnAccess(firstItemImage(items));
     return {
       items,
-      metadata: hasNextPage ? { page: page + 1, collectedIds } : undefined,
+      metadata: hasNextPage ? { page: (metadata?.page ?? 1) + 1, collectedIds } : undefined,
     };
   }
 
@@ -571,25 +538,14 @@ export class RCOExtension
     return cheerio.load(html);
   }
 
-  private async fetchDocument(url: string): Promise<{ status: number; body: string }> {
-    const [response, data] = await Application.scheduleRequest({
-      url,
-      method: "GET",
-    });
-    const body = Application.arrayBufferToUTF8String(data);
-    this.checkCloudflare(response.status, body);
-    return { status: response.status, body };
-  }
-
   private imageAccessVerified = false;
 
   /**
-   * Cover and page images share the challenged main domain (the CDN keeps
-   * working without cookies). Probe the first image so we can raise a
-   * Cloudflare bypass against the image host instead of showing broken
-   * images.
+   * Cover and page images live on the CDN subdomain. Probe the first image
+   * so a challenge there raises the bypass against the image host instead of
+   * silently showing broken images.
    */
-  private async ensureImageAccess(probeUrl: string): Promise<void> {
+  private async ensureCdnAccess(probeUrl: string): Promise<void> {
     if (this.imageAccessVerified || !probeUrl) return;
     if (!probeUrl.startsWith(baseUrl) && !probeUrl.startsWith(cdnUrl)) return;
 
@@ -639,6 +595,12 @@ export class RCOExtension
   }
 }
 
+/** Image URL of the first carousel item, if it carries one. */
+function firstItemImage(items: DiscoverSectionItem[]): string {
+  const first = items[0];
+  return first && "imageUrl" in first ? first.imageUrl : "";
+}
+
 function createDiscoverSectionItem(options: {
   id: string;
   image: string;
@@ -656,30 +618,20 @@ function createDiscoverSectionItem(options: {
   };
 }
 
-/** Image URL of the first carousel item, if it carries one. */
-function firstItemImage(items: DiscoverSectionItem[]): string {
-  const first = items[0];
-  return first && "imageUrl" in first ? first.imageUrl : "";
-}
-
-/** Slug of a comic link, ignoring any trailing chapter segment. */
+/** Slug of a comic's main page link; chapter links (/comic/slug/42) are skipped by callers. */
 function parseComicId(href: string | undefined): string {
   if (!href) return "";
-  const path = stripOrigin(href);
-  const match = path.match(/^\/?comic\/([^/?#]+)/);
+  const path = href.replace(/^https?:\/\/[^/]+/i, "");
+  const match = path.match(/\/comic\/([^/?#]+)\/?(?:[?#]|$)/);
   return match ? decodeURIComponent(match[1]) : "";
 }
 
 /** Chapter id is the last URL segment, e.g. "162" or "annual2022". */
 function parseChapterId(href: string | undefined): string {
   if (!href) return "";
-  const path = stripOrigin(href);
-  const match = path.match(/^\/?comic\/[^/]+\/([^/?#]+)/);
+  const path = href.replace(/^https?:\/\/[^/]+/i, "");
+  const match = path.match(/\/comic\/[^/]+\/([^/?#]+)/);
   return match ? decodeURIComponent(match[1]) : "";
-}
-
-function stripOrigin(href: string): string {
-  return href.replace(/^https?:\/\/[^/]+/i, "").trim();
 }
 
 function absoluteUrl(raw: string | undefined): string {
@@ -691,7 +643,7 @@ function absoluteUrl(raw: string | undefined): string {
 }
 
 /**
- * Dates like "31 May. 2022"; returns undefined instead of an invalid date
+ * Dates like "31 May 2022"; returns undefined instead of an invalid date
  * when the text is not a real date.
  */
 function parseChapterDate(dateText: string): Date | undefined {
@@ -706,28 +658,28 @@ function parseChapterDate(dateText: string): Date | undefined {
 }
 
 /**
- * Reads comic cards from a results page. Uses the comic-list card layout
- * (a .media block with a linked cover) and falls back to any link to a
- * comic's main page that contains a cover image.
+ * Reads comic cards from a results page. Uses the current card layout
+ * (an anchor wrapping .rc-cover) and falls back to any link to a comic's main
+ * page that contains a cover image.
  */
 export function parseComicCards($: CheerioAPI): SearchResultItem[] {
   const items: SearchResultItem[] = [];
   const seen = new Set<string>();
 
-  let cards = $(".media:has(.media-left a[href*='/comic/'])");
+  let cards = $("a:has(.rc-cover)");
   if (cards.length === 0) {
     cards = $("a[href*='/comic/']:has(img)");
   }
 
   cards.each((_, element) => {
-    const unit = $(element).is("a") ? $(element) : $(element).find(".media-left a").first();
+    const unit = $(element);
     const mangaId = parseComicId(unit.attr("href"));
     if (!mangaId || seen.has(mangaId)) return;
 
-    const img = $(element).find("img").first();
-    const imageUrl = absoluteUrl(img.attr("data-src") || img.attr("src"));
+    const img = unit.find(".rc-cover img, img").first();
+    const imageUrl = img.attr("data-src") || img.attr("src") || "";
     const title = (
-      $(element).find(".media-heading").first().text().trim() ||
+      unit.find("p").first().text().trim() ||
       unit.attr("title")?.trim() ||
       img.attr("alt")?.trim() ||
       ""
@@ -735,7 +687,7 @@ export function parseComicCards($: CheerioAPI): SearchResultItem[] {
     if (!title) return;
 
     seen.add(mangaId);
-    items.push({ mangaId, title, imageUrl });
+    items.push({ mangaId, title, imageUrl: absoluteUrl(imageUrl) });
   });
 
   return items;
