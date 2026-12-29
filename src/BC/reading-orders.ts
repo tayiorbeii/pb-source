@@ -77,27 +77,23 @@ export function collectionIdFor(url: string): string {
   return `cbo-${slug}`;
 }
 
+/**
+ * Instant, network-free: the app aggregates this over every source and a
+ * slow call here gets the whole source dropped from the collections list.
+ * The real title fills in when the order is first opened.
+ */
 export async function getReadingOrderConfigs(): Promise<ReadingOrderConfig[]> {
   const configs: ReadingOrderConfig[] = [];
   for (const url of getReadingOrderUrls()) {
     const id = collectionIdFor(url);
-    let title = Application.getState(`cbo_title_${id}`) as string | undefined;
-    if (typeof title !== "string" || !title) {
-      try {
-        const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status === 200) {
-          title = parseReadingOrder(Application.arrayBufferToUTF8String(data)).title;
-        }
-      } catch {
-        // Keep the placeholder title; the fetch retries next call.
-      }
-      if (typeof title !== "string" || !title) {
-        title = "Reading Order (open once to load)";
-      } else {
-        Application.setState(title, `cbo_title_${id}`);
-      }
-    }
-    configs.push({ id, url, title });
+    const cachedTitle = Application.getState(`cbo_title_${id}`) as string | undefined;
+    configs.push({
+      id,
+      url,
+      title: typeof cachedTitle === "string" && cachedTitle
+        ? cachedTitle
+        : "Reading order (import starts on first open)",
+    });
   }
   return configs;
 }
