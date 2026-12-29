@@ -40,6 +40,14 @@ import {
   getReadingOrderSeriesRange,
   getOrderedSeries,
   getReadingOrderConfigs,
+  getReadingOrderIssues,
+  getFirstMatchedCover,
+  getMatchedMangaId,
+  getOrderFromRegistry,
+  registerOrder,
+  resolveReadingOrderIssue,
+  type ReadingOrderConfig,
+  type ReadingOrderIssue,
   clearMatchCache,
   setReadingOrderUrls,
   getReadingOrderUrls,
@@ -52,6 +60,22 @@ import { sha256FirstWord } from "../utils/sha256";
 // can be rotated in one place if the site moves.
 const ENCODED_BASE_URL = "aHR0cHM6Ly9iYXRjYXZlLmJpeg==";
 const baseUrl = decodeUrl(ENCODED_BASE_URL);
+
+const VIRTUAL_PREFIX = "cbo-";
+
+function isVirtualReadingOrder(mangaId: string): boolean {
+  return mangaId.startsWith(VIRTUAL_PREFIX);
+}
+
+function virtualOrderConfig(mangaId: string): ReadingOrderConfig & { displayName: string } {
+  const reg = getOrderFromRegistry(mangaId);
+  return {
+    id: mangaId,
+    url: reg?.url ?? "",
+    title: mangaId,
+    displayName: reg?.title ?? mangaId,
+  };
+}
 
 type BCImplementation = Extension &
   ManagedCollectionProviding &
@@ -335,6 +359,10 @@ export class BCExtension implements BCImplementation {
   }
 
   async getMangaDetails(mangaId: string): Promise<SourceManga> {
+    if (isVirtualReadingOrder(mangaId)) {
+      return this.getReadingOrderMangaDetails(mangaId);
+    }
+
     // Expected mangaId: 6975-invincible-2003
     const request = { url: mangaUrl(mangaId), method: "GET" };
 
@@ -392,7 +420,47 @@ export class BCExtension implements BCImplementation {
     };
   }
 
+  private async getReadingOrderMangaDetails(mangaId: string): Promise<SourceManga> {
+    const config = virtualOrderConfig(mangaId);
+    const reg = getOrderFromRegistry(mangaId);
+    const issues = await getReadingOrderIssues(config).catch(() => [] as ReadingOrderIssue[]);
+    const cover = getFirstMatchedCover(config);
+
+    return {
+      mangaId,
+      mangaInfo: {
+        primaryTitle: reg?.title ?? config.displayName,
+        secondaryTitles: [],
+        thumbnailUrl: cover,
+        synopsis: `Comic book reading order from comicbookreadingorders.com — ${issues.length || "hundreds of"} issues in story order. Open chapters in order; issues whose series are not on BC are listed but cannot be opened.`,
+        author: "comicbookreadingorders.com",
+        contentRating: ContentRating.EVERYONE,
+        status: "COMPLETED",
+        tagGroups: [
+          {
+            id: "reading-order",
+            title: "Reading Order",
+            tags: [{ id: "readingorder", title: "Reading Order" }],
+          },
+        ],
+      },
+    };
+  }
+
   async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+    if (isVirtualReadingOrder(sourceManga.mangaId)) {
+      const config = virtualOrderConfig(sourceManga.mangaId);
+      const issues = await getReadingOrderIssues(config);
+      return issues.map((issue, idx) => ({
+        chapterId: issue.slug,
+        title: `${String(idx + 1).padStart(3, "0")} · ${issue.title}${issue.note ? ` — ${issue.note}` : ""}`,
+        sourceManga,
+        chapNum: idx + 1,
+        volume: 0,
+        langCode: "🇬🇧",
+      }));
+    }
+
     // Expected mangaId format: 6975-invincible-2003
     const request = {
       url: mangaUrl(sourceManga.mangaId),
@@ -454,6 +522,41 @@ export class BCExtension implements BCImplementation {
   }
 
   async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+    if (isVirtualReadingOrder(chapter.sourceManga.mangaId)) {
+      const config = virtualOrderConfig(chapter.sourceManga.mangaId);
+      const issues = await getReadingOrderIssues(config);
+      const idx = issues.findIndex((e) => e.slug === chapter.chapterId);
+      if (idx === -1) throw new Error("Reading order entry not found");
+      const entry = issues[idx];
+
+      const minimalInfo = {
+        primaryTitle: entry.series,
+        secondaryTitles: [] as string[],
+        thumbnailUrl: "",
+        synopsis: "",
+        contentRating: ContentRating.EVERYONE,
+      };
+
+      const { realMangaId, realChapterId } = await resolveReadingOrderIssue(
+        config,
+        entry,
+        idx,
+        async (realMangaId) => {
+          const realChapters = await this.getChapters({
+            mangaId: realMangaId,
+            mangaInfo: minimalInfo,
+          } as SourceManga);
+          return realChapters.map((c) => ({ chapterId: c.chapterId, chapNum: c.chapNum, title: c.title }));
+        },
+      );
+
+      return this.getChapterDetails({
+        chapterId: realChapterId,
+        sourceManga: { mangaId: realMangaId, mangaInfo: minimalInfo } as SourceManga,
+        chapNum: entry.issue ?? 0,
+      } as Chapter);
+    }
+
     // news_id = numeric mangaId prefix, chapter_id = chapterId.
     const newsId = parseNewsId(chapter.sourceManga.mangaId);
     if (!newsId) {
@@ -695,8 +798,8 @@ export class BCExtension implements BCImplementation {
   }
 
   /**
-   * Reading orders discovered from comicbookreadingorders.com's index, so
-   * the section has a full catalog (and a working expand arrow).
+   * Reading orders from comicbookreadingorders.com, presented as one
+   * browseable series per order: its chapters are the ordered issues.
    */
   async getReadingOrdersSectionItems(
     _section: DiscoverSection,
@@ -742,22 +845,19 @@ export class BCExtension implements BCImplementation {
           });
         }
 
-        return orders.map((order) => ({
-          type: "genresCarouselItem" as const,
-          searchQuery: {
-            title: "",
-            metadata: {
-              page: 1,
-              collectedIds: [] as string[],
-              genre: "",
-              folderUrl: "",
-              readingOrderUrl: order.url,
-              readingOrderTitle: order.title,
-            },
-          },
-          name: order.title,
-          metadata: { page: 1 },
-        }));
+        const items: DiscoverSectionItem[] = [];
+        for (const order of orders) {
+          const id = `cbo-${collectionIdFor(order.url).replace(/^cbo-/, "")}`;
+          registerOrder(id, order.url, order.title);
+          items.push({
+            mangaId: id,
+            title: order.title,
+            imageUrl: "",
+            subtitle: "Reading order",
+            type: "simpleCarouselItem",
+          });
+        }
+        return items;
       },
     );
   }
@@ -765,16 +865,7 @@ export class BCExtension implements BCImplementation {
   async getPopularSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const metadata: Metadata = { page: 1, collectedIds: [] };
-    const page = metadata?.page ?? 1;
-    const collectedIds = metadata?.collectedIds ?? [];
-
-    const request = {
-      url: baseUrl,
-      method: "GET",
-    };
-
-    const $ = await this.fetchCheerio(request);
+    const $ = await this.fetchCheerio({ url: baseUrl, method: "GET" });
     const items: DiscoverSectionItem[] = [];
 
     $(".poster.grid-item").each((_, element) => {
@@ -784,86 +875,78 @@ export class BCExtension implements BCImplementation {
       const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
       const mangaId = parseMangaId(unit.attr("href"));
       const rating = unit.find(".poster__label--rate").text().trim();
-
-      if (title && mangaId && !collectedIds.includes(mangaId)) {
-        collectedIds.push(mangaId);
+      if (title && mangaId) {
         items.push({
-          mangaId: mangaId,
+          mangaId,
           imageUrl: image,
-          title: title,
-          supertitle: `Rating: ${rating}`,
+          title,
+          supertitle: rating ? `Rating: ${rating}` : undefined,
           type: "featuredCarouselItem",
         });
       }
     });
 
     const hasNextPage = !!$(".panel-page-number .page-blue").next().length;
+    return { items, metadata: hasNextPage ? { page: 2, collectedIds: [] } : undefined };
+  }
 
-    return {
-      items: items,
-      metadata: hasNextPage ? { page: page + 1, collectedIds } : undefined,
-    };
+  /** /watched/ — what the community is reading right now. */
+  async getPopularNowSectionItems(
+    _section: DiscoverSection,
+  ): Promise<PagedResults<DiscoverSectionItem>> {
+    return this.cachedSectionItems(
+      "bc_popular_now_items",
+      60 * 60 * 1000,
+      async () => {
+        const $ = await this.fetchCheerio({
+          url: new URLBuilder(baseUrl).addPath("watched").addPath("").build(),
+          method: "GET",
+        });
+        return parsePosterItems($);
+      },
+    );
   }
 
   async getNewComicsSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const metadata: Metadata = { page: 1, collectedIds: [] };
-    const page = metadata?.page ?? 1;
-    const collectedIds = metadata?.collectedIds ?? [];
-
     const request = {
-      url: page > 1 ? `${baseUrl}/page/${page}/` : `${baseUrl}/`,
+      url: baseUrl,
       method: "GET",
     };
-
     const $ = await this.fetchCheerio(request);
     const items: DiscoverSectionItem[] = [];
 
-    // Use the content container's id so we only target the current list
     $("#content-load .latest.grid-item").each((_, element) => {
       const unit = $(element);
-      // Target the anchor inside .latest__title to keep inner icons out of the title text
       const title = unit.find(".latest__title a").clone().children().remove().end().text().trim();
       const imgEl = unit.find(".latest__img img");
-      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("data-lazy-src") || imgEl.attr("src"));
-      // Grab the href from the title anchor rather than using closest()
+      const image = absoluteUrl(imgEl.attr("data-src") || imgEl.attr("src"));
       const mangaId = parseMangaId(unit.find(".latest__title a").attr("href"));
       const latestChapter = unit.find(".latest__chapter a").text().trim();
-
-      if (title && mangaId && !collectedIds.includes(mangaId)) {
-        collectedIds.push(mangaId);
-        items.push(
-          createDiscoverSectionItem({
-            id: mangaId,
-            image: image,
-            title: title,
-            subtitle: latestChapter,
-            type: "simpleCarouselItem",
-          }),
-        );
+      if (title && mangaId) {
+        items.push({
+          mangaId,
+          imageUrl: image,
+          title,
+          subtitle: latestChapter,
+          type: "simpleCarouselItem",
+        });
       }
     });
 
     const hasNextPage = !!$(".pagination__btn-loader a").length;
-
-    return {
-      items: items,
-      metadata: hasNextPage ? { page: page + 1, collectedIds } : undefined,
-    };
+    return { items };
   }
 
   async getGenreSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const metadata = { page: 1, collectedIds: [] };
     const genres = BC_GENRES;
 
     return {
       items: genres.map((genre) => ({
         type: "genresCarouselItem" as const,
-        // The chip payload lands in getSearchResults as query.metadata.
-        // Compile every key (bridge rule: no undefined keys).
         searchQuery: {
           title: "",
           metadata: {
@@ -871,6 +954,7 @@ export class BCExtension implements BCImplementation {
             collectedIds: [] as string[],
             genre: genre.path,
             folderUrl: "",
+            readingOrderUrl: "",
           },
         },
         name: genre.value,
@@ -878,17 +962,7 @@ export class BCExtension implements BCImplementation {
       })),
     };
   }
-  async getPopularNowSectionItems(
-    _section: DiscoverSection,
-  ): Promise<PagedResults<DiscoverSectionItem>> {
-    const $ = await this.fetchCheerio({
-      url: new URLBuilder(baseUrl).addPath("watched").addPath("").build(),
-      method: "GET",
-    });
-    return { items: parsePosterItems($) };
-  }
 
-  /** Folders hub: community-curated collections, each a listings page. */
   /** Community-curated comic folders, from the /folder/ hub. */
   async getFoldersSectionItems(
     _section: DiscoverSection,
@@ -934,6 +1008,9 @@ export class BCExtension implements BCImplementation {
 
 
   getMangaShareUrl(mangaId: string): string {
+    if (isVirtualReadingOrder(mangaId)) {
+      return getOrderFromRegistry(mangaId)?.url ?? `${baseUrl}/`;
+    }
     return mangaUrl(mangaId);
   }
 

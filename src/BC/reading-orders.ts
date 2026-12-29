@@ -1,6 +1,6 @@
 import * as cheerio from "cheerio";
 import { CheerioAPI } from "cheerio";
-import { ContentRating, type ManagedCollection, type SourceManga } from "@paperback/types";
+import { ContentRating, type Chapter, type ManagedCollection, type SourceManga } from "@paperback/types";
 
 /**
  * Reading-order import for BC, backed by comicbookreadingorders.com.
@@ -12,8 +12,11 @@ import { ContentRating, type ManagedCollection, type SourceManga } from "@paperb
  * tens of searches only happen once per order.
  */
 
-const DEFAULT_ORDER_URLS = [
-  "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
+const DEFAULT_ORDER_URLS: { url: string; title: string }[] = [
+  {
+    url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
+    title: "Star Wars (Marvel)",
+  },
 ];
 
 const SEARCH_PAUSE_MS = 300;
@@ -60,7 +63,11 @@ export function getReadingOrderUrls(): string[] {
   const urls = typeof stored === "string" && stored.trim()
     ? stored.split(/[\n,]+/).map((u) => u.trim()).filter((u) => u.startsWith("http"))
     : [];
-  return urls.length > 0 ? urls : DEFAULT_ORDER_URLS;
+  return urls.length > 0 ? urls : DEFAULT_ORDER_URLS.map((d) => d.url);
+}
+
+function defaultTitleFor(url: string): string | undefined {
+  return DEFAULT_ORDER_URLS.find((d) => d.url === url)?.title;
 }
 
 export function setReadingOrderUrls(urls: string): void {
@@ -94,15 +101,28 @@ export async function getReadingOrderConfigs(): Promise<ReadingOrderConfig[]> {
       url,
       title: typeof cachedTitle === "string" && cachedTitle
         ? cachedTitle
-        : "Reading order (import starts on first open)",
+        : defaultTitleFor(url) ?? "Reading order (import starts on first open)",
     });
   }
   return configs;
 }
 
 /** Parse a comicbookreadingorders.com page into ordered series groups. */
+export interface ReadingOrderIssue {
+  /** Stable per-issue slug from the CBO checklist. */
+  slug: string;
+  /** "The High Republic: The Blade #1" */
+  title: string;
+  series: string;
+  issue?: number;
+  year?: number;
+  /** Era note, e.g. "382 BBY". */
+  note?: string;
+}
+
 export function parseReadingOrder(html: string): {
   title: string;
+  issues: ReadingOrderIssue[];
   seriesGroups: { series: string; year?: number; slugs: string[] }[];
 } {
   const $ = cheerio.load(html);
@@ -110,6 +130,7 @@ export function parseReadingOrder(html: string): {
   const pageTitle = ($('meta[property="og:title"]').attr("content") ||
     $("title").text()).replace(/\s*\|\s*Comic Book Reading Orders\s*$/i, "").trim();
 
+  const issues: ReadingOrderIssue[] = [];
   const seriesGroups: { series: string; year?: number; slugs: string[] }[] = [];
   const seriesIndex = new Map<string, number>();
 
@@ -122,23 +143,28 @@ export function parseReadingOrder(html: string): {
     const yearText = row.find(".year").first().text().replace(/[^0-9]/g, "");
     const year = yearText ? parseInt(yearText, 10) : undefined;
 
+    const noteRaw = row.find(".note").first().text().trim();
+    const note = noteRaw.replace(/^-\s*/, "").trim() || undefined;
+
     // "Series Name #12" -> series + issue; entries without # are one-shots.
     const match = /^(.*?)\s*#(\d+(?:\.\d+)?)$/.exec(rawTitle);
     const series = (match ? match[1] : rawTitle).replace(/\s+/g, " ").trim();
     const issue = match ? parseFloat(match[2]) : undefined;
     if (!series) return;
 
+    issues.push({ slug, title: rawTitle, series, issue, year, note });
+
     const key = seriesKey(series, year);
     const existing = seriesIndex.get(key);
     if (existing !== undefined) {
-      seriesGroups[existing].slugs.push(slug);
+      if (slug) seriesGroups[existing].slugs.push(slug);
     } else {
       seriesIndex.set(key, seriesGroups.length);
       seriesGroups.push({ series, year, slugs: slug ? [slug] : [] });
     }
   });
 
-  return { title: pageTitle, seriesGroups };
+  return { title: pageTitle, issues, seriesGroups };
 }
 
 function seriesKey(series: string, year?: number): string {
@@ -381,6 +407,37 @@ export async function getReadingOrderSeriesRange(
   return { items, hasMore };
 }
 
+/**
+ * The ordered issue list for a reading order, cached in state (the CBO page
+ * is re-fetched only when the cache is older than the TTL).
+ */
+export async function getReadingOrderIssues(
+  config: ReadingOrderConfig,
+): Promise<ReadingOrderIssue[]> {
+  const listKey = `cbo_issues_${config.id}`;
+  const timeKey = `cbo_issues_time_${config.id}`;
+  const cached = Application.getState(listKey) as ReadingOrderIssue[] | undefined;
+  const cachedAt = Application.getState(timeKey) as number | undefined;
+  if (cached && cached.length > 0 && cachedAt && Date.now() - cachedAt < 6 * 60 * 60 * 1000) {
+    return cached;
+  }
+
+  const [response, data] = await Application.scheduleRequest({
+    url: config.url,
+    method: "GET",
+  });
+  if (response.status !== 200) {
+    throw new Error(`Reading order page failed (${response.status})`);
+  }
+  const parsed = parseReadingOrder(Application.arrayBufferToUTF8String(data));
+  if (parsed.issues.length > 0) {
+    Application.setState(parsed.issues, listKey);
+    Application.setState(Date.now(), timeKey);
+    Application.setState(parsed.title, `cbo_title_${config.id}`);
+  }
+  return parsed.issues.length > 0 ? parsed.issues : (cached ?? []);
+}
+
 /** All matched series so far (managed collections). Import resumes per call. */
 export async function getOrderedSeries(
   config: ReadingOrderConfig,
@@ -423,4 +480,71 @@ export function getImportProgress(config: ReadingOrderConfig): {
   const total = groups?.length ?? 0;
   const searched = cache?.searchedUpTo ?? 0;
   return { searched, total, complete: total > 0 && searched >= total };
+}
+
+/** id -> { url, title } registry so virtual ids can resolve their CBO page. */
+export function registerOrder(id: string, url: string, title: string): void {
+  const reg = (Application.getState("cbo_registry") as Record<string, { url: string; title: string }> | undefined) ?? {};
+  if (!reg[id] || reg[id].url !== url || reg[id].title !== title) {
+    reg[id] = { url, title };
+    Application.setState(reg, "cbo_registry");
+  }
+}
+
+export function getOrderFromRegistry(id: string): { url: string; title: string } | undefined {
+  const reg = (Application.getState("cbo_registry") as Record<string, { url: string; title: string }> | undefined) ?? {};
+  return reg[id];
+}
+
+/** Cover of the earliest matched series, if the import has run. */
+export function getFirstMatchedCover(config: ReadingOrderConfig): string {
+  const cache = Application.getState(CACHE_STATE_PREFIX + config.id) as MatchCache | undefined;
+  const groups = Application.getState(`cbo_groups_${config.id}`) as { key: string }[] | undefined;
+  if (!cache?.covers) return "";
+  for (const g of groups ?? []) {
+    const cover = cache.covers[g.key];
+    if (cover) return cover;
+  }
+  return "";
+}
+
+/** The matched BC manga id for a series key ("" when unmatched). */
+export function getMatchedMangaId(config: ReadingOrderConfig, key: string): string {
+  const cache = Application.getState(CACHE_STATE_PREFIX + config.id) as MatchCache | undefined;
+  return cache?.matches?.[key] ?? "";
+}
+
+/**
+ * Resolves one reading-order issue to its real batcave series + chapter id.
+ * Advances the import up to this issue first (budget-bounded); throws a
+ * descriptive error when the series was not matched or the import has not
+ * reached this entry yet.
+ */
+export async function resolveReadingOrderIssue(
+  config: ReadingOrderConfig,
+  entry: ReadingOrderIssue,
+  index: number,
+  getSeriesChapters: (mangaId: string) => Promise<{ chapterId: string; chapNum: number; title?: string }[]>,
+): Promise<{ realMangaId: string; realChapterId: string }> {
+  const { cache, groups, complete } = await ensureSearched(config, index + 1);
+
+  const key = `${normalizeTitle(entry.series)}|${entry.year ?? ""}`;
+  const realMangaId = cache.matches[key];
+  if (!realMangaId) {
+    throw new Error(
+      complete || (cache.searchedUpTo ?? 0) >= groups.length
+        ? `"${entry.series}" was not found on BC for this reading order.`
+        : "Reading order import is still running - refresh and try again.",
+    );
+  }
+
+  const chapters = await getSeriesChapters(realMangaId);
+  let real = chapters.find((c) => entry.issue !== undefined && Math.abs(c.chapNum - entry.issue) < 0.001);
+  if (!real) {
+    real = chapters.find((c) => (c.title ?? "").includes(entry.issue !== undefined ? String(entry.issue) : entry.slug));
+  }
+  if (!real) {
+    throw new Error(`Issue #${entry.issue ?? "?"} of "${entry.series}" was not found on BC.`);
+  }
+  return { realMangaId, realChapterId: real.chapterId };
 }
