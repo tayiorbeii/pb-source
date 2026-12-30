@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
   name: "BC",
   description: "Paperback source (BC).",
-  version: "1.25",
+  version: "1.26",
   icon: "icon.png",
   language: "en",
   contentRating: ContentRating.EVERYONE,
