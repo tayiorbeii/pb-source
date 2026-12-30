@@ -480,7 +480,7 @@ function matchedSeriesInRange(
       mangaInfo: {
         primaryTitle: cache.titles[group.key] ?? group.series,
         secondaryTitles: [],
-        thumbnailUrl: cache.covers[group.key] ?? "",
+        thumbnailUrl: cache.covers[group.key] || ORDER_FALLBACK_COVER,
         synopsis: "",
         contentRating: ContentRating.EVERYONE,
       } as SourceManga["mangaInfo"],
@@ -578,16 +578,20 @@ export function getOrderFromRegistry(id: string): { url: string; title: string }
   return reg[id];
 }
 
-/** Cover of the earliest matched series, if the import has run. */
+/** Cover of a reading order before any of its series has been matched: CBO's
+ *  own share card (the og:image of every CBO page). The app rejects a
+ *  SourceManga whose thumbnailUrl is not a URL, so "" is never an option. */
+export const ORDER_FALLBACK_COVER = "https://comicbookreadingorders.com/assets/images/share.png";
+
+/** Cover of the earliest matched series; the fallback cover until then. */
 export function getFirstMatchedCover(config: ReadingOrderConfig): string {
   const cache = Application.getState(CACHE_STATE_PREFIX + config.id) as MatchCache | undefined;
   const groups = Application.getState(`cbo_groups_${config.id}`) as { key: string }[] | undefined;
-  if (!cache?.covers) return "";
   for (const g of groups ?? []) {
-    const cover = cache.covers[g.key];
+    const cover = cache?.covers?.[g.key];
     if (cover) return cover;
   }
-  return "";
+  return ORDER_FALLBACK_COVER;
 }
 
 /** The matched BC manga id for a series key ("" when unmatched). */
