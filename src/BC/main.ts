@@ -45,6 +45,8 @@ import {
   getOrderFromRegistry,
   registerOrder,
   resolveReadingOrderIssue,
+  normalizeTitle,
+  stripVolumeMarker,
   readingOrderGroupFor,
   readingOrderGroupName,
   readingOrderGroups,
@@ -323,16 +325,26 @@ export class BCExtension implements BCImplementation {
       };
     }
 
-    let $ = await this.fetchCheerio({ url: this.buildSearchUrl(query.title, page), method: "GET" });
+    // BC titles distinguish runs by year, never by volume, and the site's
+    // search AND-matches every word: "Star Wars vol 2" would only find the
+    // few titles literally containing "Vol. 2" (e.g. "The Amory Wars ... Vol. 2").
+    const searchTitle = stripVolumeMarker(query.title) || query.title;
+    let $ = await this.fetchCheerio({ url: this.buildSearchUrl(searchTitle, page), method: "GET" });
     let searchResults = this.parseReadedList($);
 
     if (searchResults.length === 0) {
-      const relaxed = relaxSearchTitle(query.title);
-      if (relaxed && relaxed !== query.title) {
+      const relaxed = relaxSearchTitle(searchTitle);
+      if (relaxed && relaxed !== searchTitle) {
         $ = await this.fetchCheerio({ url: this.buildSearchUrl(relaxed, page), method: "GET" });
         searchResults = this.parseReadedList($);
       }
     }
+
+    // The site ranks by popularity; series actually titled with the query
+    // ("Star Wars (2015-)") belong ahead of "Star Wars: Darth Vader".
+    const wanted = normalizeTitle(searchTitle);
+    const off = (title: string) => (normalizeTitle(title) === wanted ? 0 : 1);
+    searchResults.sort((a, b) => off(a.title) - off(b.title));
 
     return {
       items: searchResults,

@@ -72,7 +72,17 @@ interface MatchCache {
   matchedAt: number;
   /** How many series groups have been searched (import resumes from here). */
   searchedUpTo?: number;
+  /** Matcher that produced the matches; a bump re-searches stale entries. */
+  matcherVersion?: number;
 }
+
+/** Bumped whenever matchSeriesOnBC changes what it would pick, so caches
+ *  written by an older matcher are re-searched instead of served. */
+const MATCHER_VERSION = 2;
+const EXACT_TITLE_BONUS = 1;
+const YEAR_IN_RANGE_BONUS = 0.35;
+const YEAR_OUT_OF_RANGE_PENALTY = 0.25;
+const MIN_MATCH_SCORE = 0.5;
 
 /** Searches allowed per getOrderedSeries call; the import resumes on the
  *  next refresh so no single app call runs for minutes. */
@@ -204,6 +214,16 @@ export function normalizeTitle(title: string): string {
     .trim();
 }
 
+/** Drops "Vol. 2"-style run markers: BC titles distinguish runs by year
+ *  ("Star Wars (2015-)"), never by volume, and the site's search AND-matches
+ *  every word, so the marker only finds titles that literally contain it. */
+export function stripVolumeMarker(title: string): string {
+  return title
+    .replace(/\bvol(?:ume)?\.?\s*\d+\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 async function fetchPage(url: string): Promise<CheerioAPI> {
   const [response, data] = await Application.scheduleRequest({
     url,
@@ -215,17 +235,25 @@ async function fetchPage(url: string): Promise<CheerioAPI> {
   return cheerio.load(Application.arrayBufferToUTF8String(data));
 }
 
+interface ScoredMatch {
+  mangaId: string;
+  title: string;
+  cover: string;
+  score: number;
+}
+
 /** Search BC for a series and pick the best-matching result. */
-async function matchSeriesOnBC(series: string, year: number | undefined): Promise<{ mangaId: string; title: string; cover: string } | undefined> {
-  const normalized = normalizeTitle(series);
-  if (!normalized) return undefined;
+async function matchSeriesOnBC(series: string, year: number | undefined): Promise<ScoredMatch | undefined> {
+  const name = stripVolumeMarker(normalizeTitle(series));
+  if (!name) return undefined;
 
-  // The site search handles some series names poorly ("vol 2" style markers
-  // return no results), so fall back to progressively relaxed queries.
-  const queries = [normalized];
-  const stripped = normalized.replace(/\bvol(ume)?\s*\d+\b/g, " ").replace(/\s+/g, " ").trim();
-  if (stripped && stripped !== normalized) queries.push(stripped);
-
+  // The site's search AND-matches every word and its titles distinguish
+  // runs by year rather than volume, so ask in the site's own format
+  // ("Star Wars 2015") and fall back to the bare name when BC's year range
+  // does not line up with the reading order's.
+  const queries = year !== undefined ? [`${name} ${year}`, name] : [name];
+  const perfectScore = 1 + EXACT_TITLE_BONUS + (year !== undefined ? YEAR_IN_RANGE_BONUS : 0);
+  let best: ScoredMatch | undefined;
   for (const query of queries) {
     let $: CheerioAPI;
     try {
@@ -233,14 +261,16 @@ async function matchSeriesOnBC(series: string, year: number | undefined): Promis
     } catch {
       continue;
     }
-    const match = pickBestMatch($, query, year);
-    if (match) return match;
+    const match = pickBestMatch($, name, year);
+    if (match && (!best || match.score > best.score)) best = match;
+    if (best && best.score >= perfectScore) break;
   }
-  return undefined;
+  return best;
 }
 
-function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): { mangaId: string; title: string; cover: string } | undefined {
-  let best: { mangaId: string; title: string; cover: string; score: number } | undefined;
+function pickBestMatch($: CheerioAPI, name: string, year: number | undefined): ScoredMatch | undefined {
+  let best: ScoredMatch | undefined;
+  const nameTokens = new Set(name.split(" "));
 
   $(".readed").each((_, element) => {
     const unit = $(element);
@@ -250,13 +280,22 @@ function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): 
     if (!mangaIdRaw || !title) return;
 
     const candidate = normalizeTitle(title);
-    const queryTokens = new Set(query.split(" "));
     const candidateTokens = new Set(candidate.split(" "));
     let overlap = 0;
-    for (const token of queryTokens) {
+    for (const token of nameTokens) {
       if (token && candidateTokens.has(token)) overlap += 1;
     }
-    let score = queryTokens.size > 0 ? overlap / queryTokens.size : 0;
+    // Balance how much of the name the title covers against how much other
+    // text it carries: "Star Wars (2015-)" beats "Star Wars: Darth Vader
+    // (2020-2024)", and a title that merely contains the words among many
+    // others ("The Amory Wars: Good Apollo, ... Vol. 2") is not a match.
+    const recall = nameTokens.size > 0 ? overlap / nameTokens.size : 0;
+    const precision = candidateTokens.size > 0 ? overlap / candidateTokens.size : 0;
+    let score = recall + precision > 0 ? (2 * recall * precision) / (recall + precision) : 0;
+    if (candidate === name) score += EXACT_TITLE_BONUS;
+    // The title must be plausible on its own; the year only discriminates
+    // between plausible titles and cannot rescue an unrelated one.
+    if (score < MIN_MATCH_SCORE) return;
 
     // Prefer candidates whose year range covers the reading order's year.
     if (year !== undefined) {
@@ -264,28 +303,18 @@ function pickBestMatch($: CheerioAPI, query: string, year: number | undefined): 
       if (years.length > 0) {
         const minYear = Math.min(...years);
         const maxYear = Math.max(...years);
-        score += year >= minYear - 1 && year <= maxYear + 1 ? 0.35 : -0.25;
+        score += year >= minYear - 1 && year <= maxYear + 1 ? YEAR_IN_RANGE_BONUS : -YEAR_OUT_OF_RANGE_PENALTY;
       }
     }
 
     const mangaId = parseMangaIdFromHref(mangaIdRaw);
-    const rowCover = absoluteCover(unit.find(".readed__img img").attr("data-src") || unit.find(".readed__img img").attr("src"));
     if (mangaId && (!best || score > best.score)) {
-      best = { mangaId, title, cover: rowCover, score };
+      const img = unit.find(".readed__img img");
+      best = { mangaId, title, cover: absoluteCover(img.attr("data-src") || img.attr("src")), score };
     }
   });
 
-  if (best && best.score >= 0.5) {
-    const matched = best;
-    const coverRow = $(".readed").toArray()
-      .map((el) => $(el))
-      .find((unit) => parseMangaIdFromHref(unit.find(".readed__title a").attr("href") ?? "") === matched.mangaId);
-    const cover = coverRow
-      ? absoluteCover(coverRow.find(".readed__img img").attr("data-src") || coverRow.find(".readed__img img").attr("src"))
-      : matched.cover;
-    return { mangaId: matched.mangaId, title: matched.title, cover };
-  }
-  return undefined;
+  return best;
 }
 
 function absoluteCover(raw: string | undefined): string {
@@ -332,6 +361,7 @@ async function loadCacheAndGroups(config: ReadingOrderConfig): Promise<{
       titles: {},
       matchedAt: Date.now(),
       searchedUpTo: 0,
+      matcherVersion: MATCHER_VERSION,
     };
 
     const groups = parsed.seriesGroups.map((g) => ({
@@ -347,6 +377,12 @@ async function loadCacheAndGroups(config: ReadingOrderConfig): Promise<{
   if (!cache.covers) cache.covers = {};
   if (!cache.titles) cache.titles = {};
   if (cache.searchedUpTo === undefined) cache.searchedUpTo = 0;
+  // Matches made by an older matcher can be wrong (it searched the series
+  // name verbatim, so "Star Wars Vol. 2" found "The Amory Wars ... Vol. 2");
+  // re-search rather than keep serving them.
+  if (cache.matcherVersion !== MATCHER_VERSION) {
+    cache = { matches: {}, titles: {}, covers: {}, matchedAt: Date.now(), searchedUpTo: 0, matcherVersion: MATCHER_VERSION };
+  }
 
   const groups = (Application.getState(`cbo_groups_${config.id}`) as
     | { key: string; series: string; year?: number }[]
