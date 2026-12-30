@@ -224,15 +224,22 @@ export function stripVolumeMarker(title: string): string {
     .trim();
 }
 
-async function fetchPage(url: string): Promise<CheerioAPI> {
+/** A search results page from BC. Anything but a results page (a rate
+ *  limit or interstitial) throws, so it is never mistaken for "no match". */
+async function fetchSearchPage(query: string): Promise<CheerioAPI> {
   const [response, data] = await Application.scheduleRequest({
-    url,
+    url: `https://batcave.biz/search/${encodeURIComponent(query)}`,
     method: "GET",
   });
   if (response.status !== 200) {
-    throw new Error(`Reading order request failed (${response.status})`);
+    throw new Error(`BC search failed (${response.status}) - try again in a moment.`);
   }
-  return cheerio.load(Application.arrayBufferToUTF8String(data));
+  const $ = cheerio.load(Application.arrayBufferToUTF8String(data));
+  // Every results page states its hit count, even at zero.
+  if (!$("body").text().replace(/\s+/g, " ").includes("Your query found")) {
+    throw new Error("BC search was rate limited - try again in a moment.");
+  }
+  return $;
 }
 
 interface ScoredMatch {
@@ -255,12 +262,8 @@ async function matchSeriesOnBC(series: string, year: number | undefined): Promis
   const perfectScore = 1 + EXACT_TITLE_BONUS + (year !== undefined ? YEAR_IN_RANGE_BONUS : 0);
   let best: ScoredMatch | undefined;
   for (const query of queries) {
-    let $: CheerioAPI;
-    try {
-      $ = await fetchPage(`https://batcave.biz/search/${encodeURIComponent(query)}`);
-    } catch {
-      continue;
-    }
+    if (best) await Application.sleep(SEARCH_PAUSE_MS / 1000);
+    const $ = await fetchSearchPage(query);
     const match = pickBestMatch($, name, year);
     if (match && (!best || match.score > best.score)) best = match;
     if (best && best.score >= perfectScore) break;
@@ -396,33 +399,66 @@ async function loadCacheAndGroups(config: ReadingOrderConfig): Promise<{
  * SEARCH_BUDGET_PER_CALL searches per call; the caller re-invokes (page
  * loads, collection refreshes) to continue.
  */
+/** Searches one series group and records the match ("" when BC has none).
+ *  A failed search throws before anything is recorded, so the group is
+ *  retried later instead of being filed as "not found". */
+async function searchGroup(
+  cache: MatchCache,
+  config: ReadingOrderConfig,
+  group: { key: string; series: string; year?: number },
+): Promise<void> {
+  const match = await matchSeriesOnBC(group.series, group.year);
+  if (match) {
+    cache.matches[group.key] = match.mangaId;
+    cache.titles[group.key] = match.title;
+    cache.covers[group.key] = match.cover;
+  } else {
+    cache.matches[group.key] = "";
+  }
+  // Persist every step: a killed call keeps its progress.
+  Application.setState(cache, CACHE_STATE_PREFIX + config.id);
+  await Application.sleep(SEARCH_PAUSE_MS / 1000);
+}
+
+/** Searches series groups in story order, at most SEARCH_BUDGET_PER_CALL per
+ *  call, resuming from where the last call stopped. With `priorityKey`, only
+ *  that group is searched: the entry the user opened must not wait behind the
+ *  sequential import of every series before it. */
 async function ensureSearched(
   config: ReadingOrderConfig,
   upto: number,
+  priorityKey?: string,
 ): Promise<{ cache: MatchCache; groups: { key: string; series: string; year?: number }[]; complete: boolean }> {
   const { cache, groups } = await loadCacheAndGroups(config);
+  const complete = () => groups.length > 0 && (cache.searchedUpTo ?? 0) >= groups.length;
+
+  if (priorityKey !== undefined) {
+    const group = groups.find((g) => g.key === priorityKey);
+    if (group && cache.matches[group.key] === undefined) {
+      await searchGroup(cache, config, group);
+    }
+    return { cache, groups, complete: complete() };
+  }
 
   let searched = 0;
   const target = Math.min(upto, groups.length);
-  for (let gi = cache.searchedUpTo ?? 0; gi < target && searched < SEARCH_BUDGET_PER_CALL; gi++, searched++) {
+  for (let gi = cache.searchedUpTo ?? 0; gi < target && searched < SEARCH_BUDGET_PER_CALL; gi++) {
     const group = groups[gi];
-    const match = await matchSeriesOnBC(group.series, group.year);
-    if (match) {
-      cache.matches[group.key] = match.mangaId;
-      cache.titles[group.key] = match.title;
-      cache.covers[group.key] = match.cover;
-    } else {
-      cache.matches[group.key] = "";
+    if (cache.matches[group.key] === undefined) {
+      // A blocked search ends this pass; the cursor stays on the group so the
+      // next call retries it, and nothing is recorded as a false "not found".
+      try {
+        await searchGroup(cache, config, group);
+      } catch {
+        break;
+      }
+      searched++;
     }
     cache.searchedUpTo = gi + 1;
-    // Persist every step: a killed call keeps its progress.
     Application.setState(cache, CACHE_STATE_PREFIX + config.id);
-    await Application.sleep(SEARCH_PAUSE_MS / 1000);
   }
-  Application.setState(cache, CACHE_STATE_PREFIX + config.id);
 
-  const complete = groups.length > 0 && (cache.searchedUpTo ?? 0) >= groups.length;
-  return { cache, groups, complete };
+  return { cache, groups, complete: complete() };
 }
 
 /** Matched series for groups [from, to), deduped, in story order. */
@@ -569,19 +605,13 @@ export function getMatchedMangaId(config: ReadingOrderConfig, key: string): stri
 export async function resolveReadingOrderIssue(
   config: ReadingOrderConfig,
   entry: ReadingOrderIssue,
-  index: number,
   getSeriesChapters: (mangaId: string) => Promise<{ chapterId: string; chapNum: number; title?: string }[]>,
 ): Promise<{ realMangaId: string; realChapterId: string }> {
-  const { cache, groups, complete } = await ensureSearched(config, index + 1);
-
   const key = `${normalizeTitle(entry.series)}|${entry.year ?? ""}`;
+  const { cache } = await ensureSearched(config, 0, key);
   const realMangaId = cache.matches[key];
   if (!realMangaId) {
-    throw new Error(
-      complete || (cache.searchedUpTo ?? 0) >= groups.length
-        ? `"${entry.series}" was not found on BC for this reading order.`
-        : "Reading order import is still running - refresh and try again.",
-    );
+    throw new Error(`"${entry.series}" was not found on BC for this reading order.`);
   }
 
   const chapters = await getSeriesChapters(realMangaId);

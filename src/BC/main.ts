@@ -574,7 +574,6 @@ export class BCExtension implements BCImplementation {
       const { realMangaId, realChapterId } = await resolveReadingOrderIssue(
         config,
         entry,
-        idx,
         async (realMangaId) => {
           const realChapters = await this.getChapters({
             mangaId: realMangaId,
