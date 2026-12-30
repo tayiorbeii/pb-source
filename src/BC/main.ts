@@ -61,6 +61,31 @@ import { sha256FirstWord } from "../utils/sha256";
 const ENCODED_BASE_URL = "aHR0cHM6Ly9iYXRjYXZlLmJpeg==";
 const baseUrl = decodeUrl(ENCODED_BASE_URL);
 
+/** Reject after `seconds` so slow hosts can never hang a section render. */
+async function withTimeout<T>(promise: Promise<T>, seconds: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}: timed out after ${seconds}s`)), seconds * 1000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const DISCOVER_SECTION_SIGNATURE = [
+  "popular_section",
+  "popular_now_section",
+  "catalogue_section",
+  "new_comic_section",
+  "genres",
+  "folders",
+  "reading_orders",
+].join(",");
+
 const VIRTUAL_PREFIX = "cbo-";
 
 function isVirtualReadingOrder(mangaId: string): boolean {
@@ -96,9 +121,13 @@ export class BCExtension implements BCImplementation {
     this.requestManager.registerInterceptor();
     this.cookieStorageInterceptor.registerInterceptor();
     await this.syncWebViewUserAgent();
-    // Drop cached discover items so section changes (new sections, reorders)
-    // are picked up instead of showing stale, misaligned listings.
-    Application.invalidateDiscoverSections();
+    // Drop cached discover items only when the section list itself changed;
+    // invalidating every launch forces a full re-fetch for no reason.
+    const signature = Application.getState("bc_discover_signature");
+    if (signature !== DISCOVER_SECTION_SIGNATURE) {
+      Application.invalidateDiscoverSections();
+      Application.setState(DISCOVER_SECTION_SIGNATURE, "bc_discover_signature");
+    }
     // Warm the section chip caches so Browse never sits on a cold spinner.
     void this.getReadingOrdersSectionItems({ id: "reading_orders" } as never);
     void this.getFoldersSectionItems({ id: "folders" } as never);
@@ -807,59 +836,61 @@ export class BCExtension implements BCImplementation {
     return this.cachedSectionItems(
       "cbo_reading_orders_items",
       6 * 60 * 60 * 1000,
-      async () => {
-        const pages = [
-          "https://comicbookreadingorders.com/",
-          "https://comicbookreadingorders.com/marvel/",
-          "https://comicbookreadingorders.com/dc/",
-          "https://comicbookreadingorders.com/other/",
-        ];
-        const orders: { url: string; title: string }[] = [];
-        const seenUrls = new Set<string>();
-        for (const page of pages) {
-          try {
-            const [response, data] = await Application.scheduleRequest({
-              url: page,
-              method: "GET",
-            });
-            if (response.status !== 200) continue;
-            for (const order of parseCboIndex(Application.arrayBufferToUTF8String(data))) {
-              if (seenUrls.has(order.url)) continue;
-              seenUrls.add(order.url);
-              orders.push(order);
-            }
-          } catch {
-            // One failing page does not sink the section.
-          }
-        }
-        for (const config of await getReadingOrderConfigs()) {
-          if (!seenUrls.has(config.url)) {
-            seenUrls.add(config.url);
-            orders.push({ url: config.url, title: config.title });
-          }
-        }
-        if (orders.length === 0) {
-          orders.push({
-            url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
-            title: "Star Wars (Marvel)",
-          });
-        }
+      () => withTimeout(this.fetchReadingOrderCatalog(), 12, "Reading orders"));
+  }
 
-        const items: DiscoverSectionItem[] = [];
-        for (const order of orders) {
-          const id = `cbo-${collectionIdFor(order.url).replace(/^cbo-/, "")}`;
-          registerOrder(id, order.url, order.title);
-          items.push({
-            mangaId: id,
-            title: order.title,
-            imageUrl: "",
-            subtitle: "Reading order",
-            type: "simpleCarouselItem",
-          });
+  private async fetchReadingOrderCatalog(): Promise<DiscoverSectionItem[]> {
+    const pages = [
+      "https://comicbookreadingorders.com/",
+      "https://comicbookreadingorders.com/marvel/",
+      "https://comicbookreadingorders.com/dc/",
+      "https://comicbookreadingorders.com/other/",
+    ];
+    const orders: { url: string; title: string }[] = [];
+    const seenUrls = new Set<string>();
+    for (const page of pages) {
+      try {
+        const [response, data] = await withTimeout(
+          Application.scheduleRequest({ url: page, method: "GET" }),
+          8,
+          page,
+        );
+        if (response.status !== 200) continue;
+        for (const order of parseCboIndex(Application.arrayBufferToUTF8String(data))) {
+          if (seenUrls.has(order.url)) continue;
+          seenUrls.add(order.url);
+          orders.push(order);
         }
-        return items;
-      },
-    );
+      } catch {
+        // One failing page does not sink the section.
+      }
+    }
+    for (const config of await getReadingOrderConfigs()) {
+      if (!seenUrls.has(config.url)) {
+        seenUrls.add(config.url);
+        orders.push({ url: config.url, title: config.title });
+      }
+    }
+    if (orders.length === 0) {
+      orders.push({
+        url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
+        title: "Star Wars (Marvel)",
+      });
+    }
+
+    const items: DiscoverSectionItem[] = [];
+    for (const order of orders) {
+      const id = `cbo-${collectionIdFor(order.url).replace(/^cbo-/, "")}`;
+      registerOrder(id, order.url, order.title);
+      items.push({
+        mangaId: id,
+        title: order.title,
+        imageUrl: "",
+        subtitle: "Reading order",
+        type: "simpleCarouselItem",
+      });
+    }
+    return items;
   }
 
   async getPopularSectionItems(
