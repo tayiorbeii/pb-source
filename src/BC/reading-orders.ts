@@ -12,12 +12,37 @@ import { ContentRating, type Chapter, type ManagedCollection, type SourceManga }
  * tens of searches only happen once per order.
  */
 
-const DEFAULT_ORDER_URLS: { url: string; title: string }[] = [
+export const DEFAULT_ORDER_URLS: { url: string; title: string }[] = [
   {
     url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
     title: "Star Wars (Marvel)",
   },
 ];
+
+/** Publisher groups (the first path segment of a CBO order URL) in display order. */
+const ORDER_GROUPS: Record<string, string> = { marvel: "Marvel", dc: "DC", other: "Other" };
+
+/** The publisher group a reading-order URL belongs to. */
+export function readingOrderGroupFor(url: string): string {
+  const segment = url.replace(/^https?:\/\/[^/]+\/?/, "").split(/[/?#]/)[0]?.toLowerCase() ?? "";
+  return segment in ORDER_GROUPS ? segment : "other";
+}
+
+export function readingOrderGroupName(group: string): string {
+  return ORDER_GROUPS[group] ?? group;
+}
+
+/** Groups in display order, each with its number of orders. */
+export function readingOrderGroups(orders: { url: string }[]): { group: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const order of orders) {
+    const group = readingOrderGroupFor(order.url);
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  return Object.keys(ORDER_GROUPS)
+    .filter((group) => counts.has(group))
+    .map((group) => ({ group, count: counts.get(group) ?? 0 }));
+}
 
 const SEARCH_PAUSE_MS = 300;
 
@@ -390,21 +415,6 @@ function matchedSeriesInRange(
     });
   }
   return items;
-}
-
-/**
- * Reading-order page: group range [from, to) is searched (budget-bounded)
- * and its matched series returned in order.
- */
-export async function getReadingOrderSeriesRange(
-  config: ReadingOrderConfig,
-  from: number,
-  to: number,
-): Promise<{ items: SourceManga[]; hasMore: boolean }> {
-  const { cache, groups, complete } = await ensureSearched(config, to);
-  const items = matchedSeriesInRange(cache, groups, from, to);
-  const hasMore = !complete || to < groups.length;
-  return { items, hasMore };
 }
 
 /**

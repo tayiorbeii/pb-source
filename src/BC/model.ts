@@ -7,8 +7,6 @@ export interface Metadata extends JSONObject {
   genre?: string;
   /** Absolute folder listings URL when browsing a folder. */
   folderUrl?: string;
-  /** Absolute comicbookreadingorders.com page when opening a reading order. */
-  readingOrderUrl?: string;
-  /** Display title of the reading order (from the CBO index). */
-  readingOrderTitle?: string;
+  /** Publisher group id ("marvel" | "dc" | "other") when browsing reading orders. */
+  readingOrderGroup?: string;
 }

@@ -37,7 +37,6 @@ import {
   collectionIdFor,
   commitReadingOrderChanges,
   getImportProgress,
-  getReadingOrderSeriesRange,
   getOrderedSeries,
   getReadingOrderConfigs,
   getReadingOrderIssues,
@@ -46,6 +45,10 @@ import {
   getOrderFromRegistry,
   registerOrder,
   resolveReadingOrderIssue,
+  readingOrderGroupFor,
+  readingOrderGroupName,
+  readingOrderGroups,
+  DEFAULT_ORDER_URLS,
   type ReadingOrderConfig,
   type ReadingOrderIssue,
   clearMatchCache,
@@ -76,6 +79,8 @@ async function withTimeout<T>(promise: Promise<T>, seconds: number, label: strin
   }
 }
 
+// The suffix changes whenever a section's item shape changes, so the app
+// drops discover items it cached from an older bundle.
 const DISCOVER_SECTION_SIGNATURE = [
   "popular_section",
   "popular_now_section",
@@ -84,7 +89,7 @@ const DISCOVER_SECTION_SIGNATURE = [
   "genres",
   "folders",
   "reading_orders",
-].join(",");
+].join(",") + "|2";
 
 const VIRTUAL_PREFIX = "cbo-";
 
@@ -230,38 +235,26 @@ export class BCExtension implements BCImplementation {
       collectedIds: [],
       genre: query.metadata?.genre ?? "",
       folderUrl: query.metadata?.folderUrl ?? "",
-      readingOrderUrl: query.metadata?.readingOrderUrl ?? "",
+      readingOrderGroup: query.metadata?.readingOrderGroup ?? "",
     });
 
-    // Reading-order chip: paged, ordered series list. Each page view also
-    // advances the import by its search budget, so scrolling to the end
-    // completes the match for all series in the order.
-    if (query.metadata?.readingOrderUrl) {
-      const orderUrl = String(query.metadata.readingOrderUrl);
-      const config = {
-        id: collectionIdFor(orderUrl),
-        url: orderUrl,
-        title: query.metadata.readingOrderTitle
-          ? String(query.metadata.readingOrderTitle)
-          : "Reading order",
-      };
-
-      // One page == the next 30 groups of the reading order: the searches for
-      // exactly that range run inside this call (budget-aligned), so every
-      // "load more" extends the list by its own chunk, in story order.
-      const PAGE_GROUPS = 30;
-      const start = (page - 1) * PAGE_GROUPS;
-      const to = start + PAGE_GROUPS;
-
-      const { items, hasMore } = await getReadingOrderSeriesRange(config, start, to);
-      return {
-        items: items.map((manga) => ({
-          mangaId: manga.mangaId,
-          title: manga.mangaInfo.primaryTitle,
-          imageUrl: manga.mangaInfo.thumbnailUrl,
-        })),
-        ...(hasMore ? { metadata: nextPageMetadata() } : {}),
-      };
+    // Reading-order group chip: that publisher's orders from the cached CBO
+    // catalog, each a virtual series whose chapters are the ordered issues.
+    if (query.metadata?.readingOrderGroup) {
+      const group = String(query.metadata.readingOrderGroup);
+      const items: SearchResultItem[] = [];
+      for (const order of await this.readingOrderCatalog()) {
+        if (readingOrderGroupFor(order.url) !== group) continue;
+        const mangaId = collectionIdFor(order.url);
+        registerOrder(mangaId, order.url, order.title);
+        items.push({
+          mangaId,
+          title: order.title,
+          imageUrl: getFirstMatchedCover({ id: mangaId, url: order.url, title: order.title }),
+          subtitle: "Reading order",
+        });
+      }
+      return { items };
     }
 
     if (query.metadata?.folderUrl) {
@@ -768,83 +761,77 @@ export class BCExtension implements BCImplementation {
   }
 
   /**
-   * Serve cached section chips instantly; refresh in the background when
-   * stale. A never-frozen spinner matters more than always-fresh data here.
+   * Serve a cached list instantly; refresh in the background when stale.
+   * A never-frozen spinner matters more than always-fresh data here.
    */
+  private async cachedList<T>(
+    cacheKey: string,
+    ttlMs: number,
+    fetchList: () => Promise<T[]>,
+    fallback: T[] = [],
+  ): Promise<T[]> {
+    const persist = (items: T[]): void => {
+      if (items.length > 0) {
+        Application.setState({ items, fetchedAt: Date.now() }, cacheKey);
+      }
+    };
+    const cached = Application.getState(cacheKey) as
+      | { items: T[]; fetchedAt: number }
+      | undefined;
+    if (cached?.items?.length) {
+      if (Date.now() - (cached.fetchedAt ?? 0) >= ttlMs) {
+        void fetchList().then(persist).catch(() => {});
+      }
+      return cached.items;
+    }
+    // Nothing cached at all: first-ever load has to wait for one fetch.
+    try {
+      const items = await fetchList();
+      persist(items);
+      return items;
+    } catch {
+      return fallback;
+    }
+  }
+
   private async cachedSectionItems(
     cacheKey: string,
     ttlMs: number,
     fetchItems: () => Promise<DiscoverSectionItem[]>,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    const cached = Application.getState(cacheKey) as
-      | { items: DiscoverSectionItem[]; fetchedAt: number }
-      | undefined;
-    const isFresh = Boolean(cached?.items?.length) && Date.now() - (cached?.fetchedAt ?? 0) < ttlMs;
-    if (!isFresh) {
-      // Background refresh; also warms the cache from initialise()'s prefetch.
-      void fetchItems()
-        .then((items) => {
-          if (items.length > 0) {
-            Application.setState({ items, fetchedAt: Date.now() }, cacheKey);
-          }
-        })
-        .catch(() => {});
-    }
-    if (cached?.items?.length) {
-      return { items: cached.items };
-    }
-    // Nothing cached at all: first-ever load has to wait for one fetch.
-    try {
-      const items = await fetchItems();
-      if (items.length > 0) {
-        Application.setState({ items, fetchedAt: Date.now() }, cacheKey);
-      }
-      return { items: items.length > 0 ? items : this.readingOrdersFallbackItems() };
-    } catch {
-      return { items: this.readingOrdersFallbackItems() };
-    }
-  }
-
-  private readingOrdersFallbackItems(): DiscoverSectionItem[] {
-    return [
-      {
-        type: "genresCarouselItem" as const,
-        searchQuery: {
-          title: "",
-          metadata: {
-            page: 1,
-            collectedIds: [] as string[],
-            genre: "",
-            folderUrl: "",
-            readingOrderUrl: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
-            readingOrderTitle: "Star Wars (Marvel)",
-          },
-        },
-        name: "Star Wars (Marvel)",
-        metadata: { page: 1 },
-      },
-    ];
+    return { items: await this.cachedList(cacheKey, ttlMs, fetchItems) };
   }
 
   /**
-   * Reading orders from comicbookreadingorders.com, presented as one
-   * browseable series per order: its chapters are the ordered issues.
+   * Reading orders from comicbookreadingorders.com: one chip per publisher
+   * group. A chip lists that group's orders, each a virtual series whose
+   * chapters are the ordered issues.
    */
   async getReadingOrdersSectionItems(
     _section: DiscoverSection,
   ): Promise<PagedResults<DiscoverSectionItem>> {
-    return this.cachedSectionItems(
-      "cbo_reading_orders_items",
-      6 * 60 * 60 * 1000,
-      () => withTimeout(this.fetchReadingOrderCatalog(), 12, "Reading orders"));
+    return { items: readingOrderChips(await this.readingOrderCatalog()) };
   }
 
-  private async fetchReadingOrderCatalog(): Promise<DiscoverSectionItem[]> {
+  /** The CBO catalog, state-cached; falls back to the default order when the
+   * site cannot be reached so the section always has something to open. */
+  private async readingOrderCatalog(): Promise<{ url: string; title: string }[]> {
+    return this.cachedList(
+      "cbo_catalog",
+      6 * 60 * 60 * 1000,
+      () => withTimeout(this.fetchReadingOrderCatalog(), 12, "Reading orders"),
+      DEFAULT_ORDER_URLS,
+    );
+  }
+
+  private async fetchReadingOrderCatalog(): Promise<{ url: string; title: string }[]> {
+    // Index pages first so each group keeps the site's curated order; the
+    // root page's latest orders are only appended when they are new.
     const pages = [
-      "https://comicbookreadingorders.com/",
       "https://comicbookreadingorders.com/marvel/",
       "https://comicbookreadingorders.com/dc/",
       "https://comicbookreadingorders.com/other/",
+      "https://comicbookreadingorders.com/",
     ];
     const orders: { url: string; title: string }[] = [];
     const seenUrls = new Set<string>();
@@ -872,25 +859,9 @@ export class BCExtension implements BCImplementation {
       }
     }
     if (orders.length === 0) {
-      orders.push({
-        url: "https://comicbookreadingorders.com/other/star-wars-marvel-reading-order/",
-        title: "Star Wars (Marvel)",
-      });
+      orders.push(DEFAULT_ORDER_URLS[0]);
     }
-
-    const items: DiscoverSectionItem[] = [];
-    for (const order of orders) {
-      const id = `cbo-${collectionIdFor(order.url).replace(/^cbo-/, "")}`;
-      registerOrder(id, order.url, order.title);
-      items.push({
-        mangaId: id,
-        title: order.title,
-        imageUrl: "",
-        subtitle: "Reading order",
-        type: "simpleCarouselItem",
-      });
-    }
-    return items;
+    return orders;
   }
 
   async getPopularSectionItems(
@@ -985,7 +956,7 @@ export class BCExtension implements BCImplementation {
             collectedIds: [] as string[],
             genre: genre.path,
             folderUrl: "",
-            readingOrderUrl: "",
+            readingOrderGroup: "",
           },
         },
         name: genre.value,
@@ -1024,7 +995,7 @@ export class BCExtension implements BCImplementation {
                 collectedIds: [] as string[],
                 genre: "",
                 folderUrl: absoluteUrl(href),
-                readingOrderUrl: "",
+                readingOrderGroup: "",
               },
             },
             name,
@@ -1232,6 +1203,25 @@ function parseFolderPosters($: CheerioAPI): SearchResultItem[] {
 }
 
 
+/** One chip per publisher group; a chip lists that group's orders as series. */
+function readingOrderChips(orders: { url: string }[]): DiscoverSectionItem[] {
+  return readingOrderGroups(orders).map(({ group, count }) => ({
+    type: "genresCarouselItem" as const,
+    searchQuery: {
+      title: "",
+      metadata: {
+        page: 1,
+        collectedIds: [] as string[],
+        genre: "",
+        folderUrl: "",
+        readingOrderGroup: group,
+      },
+    },
+    name: `${readingOrderGroupName(group)} (${count})`,
+    metadata: { page: 1 },
+  }));
+}
+
 /** Reading-order links on comicbookreadingorders.com's index. */
 export function parseCboIndex(html: string): { url: string; title: string }[] {
   const $ = cheerio.load(html);
@@ -1240,9 +1230,11 @@ export function parseCboIndex(html: string): { url: string; title: string }[] {
   $("a[href*='reading-order']").each((_, element) => {
     const href = $(element).attr("href");
     if (!href) return;
-    const url = href.startsWith("http")
+    const absolute = href.startsWith("http")
       ? href
       : `https://comicbookreadingorders.com/${href.replace(/^\/+/, "")}`;
+    // In-page anchors ("...part-7/#avengers-disassembled") are the same order.
+    const url = absolute.replace(/#.*$/, "");
     if (!url.includes("reading-order") || seen.has(url)) return;
     seen.add(url);
     const raw = $(element).text().trim() ||
